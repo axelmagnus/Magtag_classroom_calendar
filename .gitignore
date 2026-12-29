@@ -1,0 +1,9 @@
+# Secrets & build artifacts
+secrets.h
+Magtag_classroom_calendar/secrets.h
+.pio/
+build/
+*.bin
+*.elf
+*.map
+.DS_Store

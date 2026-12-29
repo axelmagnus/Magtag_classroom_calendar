@@ -1,0 +1,85 @@
+#pragma once
+
+// =============================================================================
+// MagTag Classroom Calendar — Configuration
+// =============================================================================
+
+// WiFi / full data refresh interval (minutes).
+// Between full refreshes, the clock uses dead-reckoning from the ESP32-S2 RTC
+// and wakes once per minute (no WiFi) for a partial clock update.
+#define FULL_UPDATE_INTERVAL_MINUTES 30
+
+// Filter calendar events to a specific room/location (leave "" to disable).
+#define FILTER_LOCATION "B413"
+
+// Seconds-to-wake tolerance for the 3-minute pre-end alarm.
+#define ALARM_MINUTES_BEFORE_END 3
+
+// Timezone (POSIX TZ string — Central European Time with DST).
+#define TZ_INFO "CET-1CEST,M3.5.0,M10.5.0/3"
+
+// NTP server used only during full WiFi syncs.
+#define NTP_SERVER "pool.ntp.org"
+
+// Open-Meteo location (default: Stockholm — override in config or secrets).
+#define WEATHER_LAT 59.3293
+#define WEATHER_LON 18.0686
+
+// =============================================================================
+// Test Date / Time Override (for bench testing without waiting for events)
+// =============================================================================
+// Set USE_TEST_DATETIME to 1 to force a fixed date/time (no NTP override).
+#define USE_TEST_DATETIME 0
+#define TEST_YEAR   2026
+#define TEST_MONTH  12
+#define TEST_DAY    29
+#define TEST_HOUR   10
+#define TEST_MINUTE 12
+#define TEST_SECOND 0
+
+// =============================================================================
+// Hardware Pins (Adafruit MagTag — ESP32-S2)
+// =============================================================================
+// Buttons (active LOW with internal pull-ups)
+#define BTN_1 15
+#define BTN_2 14
+#define BTN_3 12
+#define BTN_4 11
+
+// Battery voltage monitor (2:1 resistor divider on MagTag)
+#define BATT_MONITOR_PIN 4
+
+// Onboard piezo speaker & shutdown pin (HIGH = enabled)
+#define SPEAKER_PIN 17
+#define SPEAKER_SHUTDOWN_PIN 16
+
+// Onboard NeoPixels (power pin LOW = enabled)
+#define NEOPIXEL_POWER_PIN 21
+#define NEOPIXEL_PIN 1
+
+// Accelerometer (LIS3DH I2C)
+#define LIS3DH_I2C_ADDR 0x19
+
+// SHT41 indoor temp/humidity sensor (I2C)
+#define SHT41_I2C_ADDR 0x44
+
+// Screen dimensions (landscape)
+#define SCREEN_W 296
+#define SCREEN_H 128
+
+// Panel split for main calendar view
+#define LEFT_PANEL_W 184
+#define RIGHT_PANEL_X LEFT_PANEL_W
+#define RIGHT_PANEL_W (SCREEN_W - LEFT_PANEL_W)
+
+// Full grayscale refresh cadence (every N full WiFi updates) to clear ghosting
+#define FULL_REFRESH_EVERY_N_UPDATES 1
+
+// Maximum events cached in RTC memory
+#define MAX_EVENTS 10
+#define MAX_TITLE_LEN 48
+#define MAX_TIME_LEN 6
+
+// Maximum news headlines cached
+#define MAX_HEADLINES 6
+#define MAX_HEADLINE_LEN 96
