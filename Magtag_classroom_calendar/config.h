@@ -7,8 +7,8 @@
 // Set to 1 while debugging over USB Serial (disables deep sleep).
 #define DEBUG_NO_DEEP_SLEEP 1
 
-// Set to 1 to force main calendar view (ignores LIS3DH orientation).
-#define FORCE_CALENDAR_MODE 1
+// Set to 1 to always show the calendar (ignores the buttons and LIS3DH orientation).
+#define FORCE_CALENDAR_MODE 0
 
 // WiFi / full data refresh interval (minutes).
 // Between full refreshes, the clock uses dead-reckoning from the ESP32-S2 RTC
@@ -77,6 +77,7 @@
 
 // Accelerometer (LIS3DH I2C)
 #define LIS3DH_I2C_ADDR 0x19
+#define ACCEL_INT_PIN 9 // LIS3DH INT1, wakes the ESP32-S2 when the MagTag is turned
 
 // SHT41 indoor temp/humidity sensor (I2C)
 #define SHT41_I2C_ADDR 0x44
@@ -102,5 +103,5 @@
 #define MAX_TIME_LEN 6
 
 // Maximum news headlines cached
-#define MAX_HEADLINES 6
-#define MAX_HEADLINE_LEN 96
+#define MAX_HEADLINES 10
+#define MAX_HEADLINE_LEN 120

@@ -55,6 +55,9 @@ void drawWeatherIcon(DisplayT &d, WeatherIconId id, int x, int y, int size,
   int cx = x + size / 2;
   int cy = y + size / 2;
   int r = max(3, size / 5);
+  // Rain, snow, lightning and fog details are designed for r = 4 and scale with it
+  auto k = [r](int v) { return r <= 4 ? v : (v * r) / 4; };
+  int thick = r <= 4 ? 1 : 2; // Line thickness of those details
 
   switch (id) {
     case ICON_SUN:
@@ -64,8 +67,8 @@ void drawWeatherIcon(DisplayT &d, WeatherIconId id, int x, int y, int size,
         float a = i * 0.785398f;
         int x1 = cx + (int)(cosf(a) * (r + 2));
         int y1 = cy + (int)(sinf(a) * (r + 2));
-        int x2 = cx + (int)(cosf(a) * (r + max(3, size / 6)));
-        int y2 = cy + (int)(sinf(a) * (r + max(3, size / 6)));
+        int x2 = cx + (int)(cosf(a) * (r + max(3, size / 8)));
+        int y2 = cy + (int)(sinf(a) * (r + max(3, size / 8)));
         d.drawLine(x1, y1, x2, y2, cDark);
       }
       break;
@@ -84,23 +87,29 @@ void drawWeatherIcon(DisplayT &d, WeatherIconId id, int x, int y, int size,
     case ICON_RAIN:
       drawCloud(d, cx, cy - 2, r - 1, cDark, cBlack);
       for (int i = -1; i <= 1; i++) {
-        d.drawLine(cx + i * 4, cy + r + 1, cx + i * 4 - 1, cy + r + 4, cBlack);
+        for (int t = 0; t < thick; t++)
+          d.drawLine(cx + k(i * 4) + t, cy + r + 1, cx + k(i * 4 - 1) + t, cy + r + 1 + k(3), cBlack);
       }
       break;
 
     case ICON_SNOW:
       drawCloud(d, cx, cy - 2, r - 1, cLight, cBlack);
-      d.fillCircle(cx - 4, cy + r + 2, 1, cDark);
-      d.fillCircle(cx, cy + r + 4, 1, cDark);
-      d.fillCircle(cx + 4, cy + r + 2, 1, cDark);
+      d.fillCircle(cx - k(4), cy + r + (r <= 4 ? 2 : k(2) - 1), thick, cDark);
+      d.fillCircle(cx, cy + r + (r <= 4 ? 4 : k(3) - 1), thick, cDark);
+      d.fillCircle(cx + k(4), cy + r + (r <= 4 ? 2 : k(2) - 1), thick, cDark);
       break;
 
-    case ICON_STORM:
+    case ICON_STORM: {
       drawCloud(d, cx, cy - 2, r - 1, cDark, cBlack);
-      d.drawLine(cx, cy + r, cx - 2, cy + r + 3, cBlack);
-      d.drawLine(cx - 2, cy + r + 3, cx + 1, cy + r + 3, cBlack);
-      d.drawLine(cx + 1, cy + r + 3, cx - 1, cy + r + 6, cBlack);
+      // Flatter when large so it stays inside the icon
+      int mid = r <= 4 ? 3 : k(2), tip = r <= 4 ? 6 : k(4) - 1;
+      for (int t = 0; t < thick; t++) {
+        d.drawLine(cx + t, cy + r, cx - k(2) + t, cy + r + mid, cBlack);
+        d.drawLine(cx - k(2), cy + r + mid + t, cx + k(1), cy + r + mid + t, cBlack);
+        d.drawLine(cx + k(1) + t, cy + r + mid, cx - k(1) + t, cy + r + tip, cBlack);
+      }
       break;
+    }
 
     case ICON_FOG:
       drawCloud(d, cx, cy - 3, r - 1, cLight, cDark);
@@ -114,12 +123,12 @@ void drawWeatherIcon(DisplayT &d, WeatherIconId id, int x, int y, int size,
   }
 }
 
-// Compact Guardian "G" badge (16x16 stylized circle)
+// Compact Guardian "G" badge (13x13 stylized circle, fits the 6pt header)
 template <typename DisplayT>
 void drawGuardianLogo(DisplayT &d, int x, int y, uint16_t cBlack, uint16_t cWhite) {
-  d.fillCircle(x + 8, y + 8, 8, cBlack);
+  d.fillCircle(x + 6, y + 6, 6, cBlack);
   d.setTextColor(cWhite);
   d.setTextSize(1);
-  d.setCursor(x + 5, y + 4);
+  d.setCursor(x + 4, y + 3);
   d.print("G");
 }

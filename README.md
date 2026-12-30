@@ -8,14 +8,12 @@ An **Adafruit MagTag** (ESP32-S2, 2.9" 296×128 4-level grayscale e-ink) classro
 * **Classroom calendar view (Landscape):** Ongoing event in the **largest font**, upcoming events below in a smaller font, and a compact clock in the header.
 * **Weather & battery panel (Right side):** Live outdoor temperature (**Open-Meteo**), indoor temperature (**SHT41**), forecast rows for the next upcoming **08 / 12 / 16** (passed hours roll over to tomorrow) with 4-level grayscale icons, **battery voltage only** (no %), and the **last full update timestamp (`UPD HH:MM`)** so you can see at what voltage the MagTag drops out.
 * **3-minute pre-end alarm:** Plays the opening beats of Beethoven's *Ode to Joy* on the MagTag's onboard piezo speaker (`melody.h`).
-* **Orientation & button modes (LIS3DH accelerometer):**
-  * **Landscape:** Calendar + weather/battery panel.
-  * **Portrait (vertical) + any button:** 5-day weather forecast.
-  * **Upside down:**
-    * `BTN_1`: The Guardian World News (top 3 headlines + small logo)
-    * `BTN_2`: The Guardian World News (next 3 headlines)
-    * `BTN_3`: SVT Text / Swedish news (first 3 headlines via `api.texttv.nu`)
-    * `BTN_4`: SVT Text / Swedish news (next 3 headlines)
+* **Buttons choose the view** (it stays until another button is pressed):
+  * `BTN_1` (D15): Calendar + weather/battery panel
+  * `BTN_2` (D14): The Guardian World News (press again for more headlines)
+  * `BTN_3` (D12): SVT Text / Swedish news via `api.texttv.nu` (press again for more headlines)
+  * `BTN_4` (D11): 5-day forecast: icon, high/low (feels-like high/low), chance of precipitation, precipitation for the day in mm, short description when there is room, today's sunrise/sunset, and battery voltage
+* **Turned on either side (LIS3DH accelerometer):** the 5-day forecast in portrait (without the mm amounts). Turning it also wakes it from deep sleep (LIS3DH interrupt on GPIO 9). Turn it back to return to the chosen view.
 * **Test Date/Time macro:** Set `USE_TEST_DATETIME 1` in `config.h` to bench-test layout and alarms at any date/time.
 
 ## Setup

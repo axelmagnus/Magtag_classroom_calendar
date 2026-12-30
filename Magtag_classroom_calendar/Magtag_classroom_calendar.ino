@@ -10,13 +10,12 @@
  *  - Outdoor temp (Open-Meteo), indoor temp/humidity (SHT41), next 08/12/16 forecast
  *  - Battery voltage only (no %) + last full update timestamp
  *  - "Ode to Joy" alarm 3 minutes before the ongoing event ends
- *  - LIS3DH orientation modes:
- *      * Landscape: Calendar + weather/battery panel
- *      * Portrait (vertical) + button: Multi-day weather forecast
- *      * Upside down + buttons:
- *          BTN_1: Guardian World News (top 3 + logo)
- *          BTN_2: Guardian World News (next 3)
- *          BTN_3 / BTN_4: Swedish news via texttv.se API
+ *  - Buttons choose the view:
+ *      * BTN_1 (D15): Calendar
+ *      * BTN_2 (D14): Guardian World News (press again for more)
+ *      * BTN_3 (D12): SVT Text news (press again for more)
+ *      * BTN_4 (D11): 5-day forecast
+ *  - Turned on either side (LIS3DH): 5-day forecast in portrait
  */
 
 #include <Arduino.h>
@@ -27,6 +26,7 @@
 #include <Wire.h>
 #include <time.h>
 #include <sys/time.h>
+#include <driver/rtc_io.h>
 
 #include <Adafruit_ThinkInk.h>
 #include <Adafruit_LIS3DH.h>
@@ -75,6 +75,10 @@ struct DayForecast
   char dow[4];
   float tempMax;
   float tempMin;
+  float feelsMax;
+  float feelsMin;
+  int pop;        // Max precipitation probability, %
+  float precipMm; // Precipitation for the whole day (snow as melted water)
   int wmoCode;
 };
 
@@ -101,6 +105,8 @@ struct RtcState
   float outdoorTempC;
   HourForecast slots[FORECAST_SLOTS]; // Next upcoming forecast hours, soonest first
   DayForecast days[5];
+  char sunrise[6]; // Today, HH:MM
+  char sunset[6];
   int eventCount;
   CalendarEvent events[MAX_EVENTS];
   int lastAlarmEventStart;
@@ -108,15 +114,22 @@ struct RtcState
   int guardianCount;
   char svtHeadlines[MAX_HEADLINES][MAX_HEADLINE_LEN];
   int svtCount;
+  uint8_t view;  // ViewId picked with the buttons
+  int newsStart;     // First headline on the current news page
+  int nextNewsStart; // First headline on the page after that
 };
 
 RTC_DATA_ATTR RtcState rtcState;
 
-enum OrientationMode : uint8_t
+// Rotation the screen was last drawn with (0 = landscape, 1/3 = portrait)
+RTC_DATA_ATTR int shownRotation = 0;
+
+enum ViewId : uint8_t
 {
-  ORIENT_LANDSCAPE = 0,
-  ORIENT_PORTRAIT = 1,
-  ORIENT_UPSIDE_DOWN = 2
+  VIEW_CALENDAR = 0, // BTN_1 (also the default after power-on)
+  VIEW_GUARDIAN = 1, // BTN_2
+  VIEW_SVT = 2,      // BTN_3
+  VIEW_FORECAST = 3  // BTN_4
 };
 
 // =============================================================================
@@ -138,6 +151,22 @@ String utf8ToLatin1(const String &in)
       uint8_t c2 = (uint8_t)in[++i];
       uint16_t cp = ((c & 0x1F) << 6) | (c2 & 0x3F);
       out += (cp <= 0xFF) ? (char)cp : '?';
+    }
+    else if ((c & 0xF0) == 0xE0 && i + 2 < in.length())
+    {
+      uint16_t cp = ((c & 0x0F) << 12) | (((uint8_t)in[i + 1] & 0x3F) << 6) | ((uint8_t)in[i + 2] & 0x3F);
+      i += 2;
+      // Typographic punctuation (common in news headlines) -> plain ASCII
+      if (cp == 0x2018 || cp == 0x2019)
+        out += '\'';
+      else if (cp == 0x201C || cp == 0x201D)
+        out += '"';
+      else if (cp >= 0x2010 && cp <= 0x2015)
+        out += '-';
+      else if (cp == 0x2026)
+        out += "...";
+      else
+        out += '?';
     }
     else
     {
@@ -185,40 +214,76 @@ void applyTestDateTimeIfEnabled()
 #endif
 }
 
-OrientationMode detectOrientation()
+// Returns the display rotation for portrait (1 or 3, depending on which side the
+// MagTag stands on), or 0 when it is in landscape or lying flat.
+// Axis mapping from Adafruit's MagTag shipping_demo.
+int detectRotation()
 {
-  if (!lis.begin(LIS3DH_I2C_ADDR))
+  static bool ready = false;
+  if (!ready)
   {
-    return ORIENT_LANDSCAPE;
+    ready = lis.begin(LIS3DH_I2C_ADDR);
+    if (!ready)
+      return 0;
+    lis.setRange(LIS3DH_RANGE_2_G);
+    delay(30); // Let the first sample arrive
   }
-  lis.setRange(LIS3DH_RANGE_2_G);
   sensors_event_t evt;
   lis.getEvent(&evt);
   float ax = evt.acceleration.x;
   float ay = evt.acceleration.y;
-  if (fabsf(ax) > fabsf(ay))
+  if (fabsf(ay) < 5.0f)
   {
-    return ORIENT_PORTRAIT;
-  }
-  if (ay < -4.0f)
-  {
-    return ORIENT_UPSIDE_DOWN;
-  }
-  return ORIENT_LANDSCAPE;
-}
-
-int checkPressedButton()
-{
-  const int pins[] = {BTN_1, BTN_2, BTN_3, BTN_4};
-  for (int i = 0; i < 4; i++)
-  {
-    pinMode(pins[i], INPUT_PULLUP);
-    if (digitalRead(pins[i]) == LOW)
-    {
-      return i + 1;
-    }
+    if (ax < -5.0f)
+      return 1;
+    if (ax > 5.0f)
+      return 3;
   }
   return 0;
+}
+
+const uint8_t BUTTON_PINS[4] = {BTN_1, BTN_2, BTN_3, BTN_4};
+
+// Last pressed button (1-4), set by interrupt so presses made while the screen
+// refreshes or WiFi is busy are not lost.
+volatile uint8_t pendingButton = 0;
+volatile uint32_t lastButtonEdgeMs[4] = {0, 0, 0, 0};
+
+void IRAM_ATTR onButtonEdge(void *arg)
+{
+  int i = (int)(intptr_t)arg;
+  uint32_t now = millis();
+  // A press is a falling edge after 50 ms of quiet (debounce)
+  if (digitalRead(BUTTON_PINS[i]) == LOW && now - lastButtonEdgeMs[i] > 50)
+    pendingButton = i + 1;
+  lastButtonEdgeMs[i] = now;
+}
+
+void setupButtons()
+{
+  // After a button wake from deep sleep the button is usually released by now,
+  // so ask the wake-up controller which one it was.
+  uint64_t wakeMask = 0;
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1)
+    wakeMask = esp_sleep_get_ext1_wakeup_status();
+
+  for (int i = 0; i < 4; i++)
+  {
+    rtc_gpio_deinit((gpio_num_t)BUTTON_PINS[i]);
+    pinMode(BUTTON_PINS[i], INPUT_PULLUP);
+    if (wakeMask & (1ULL << BUTTON_PINS[i]))
+      pendingButton = i + 1;
+    attachInterruptArg(BUTTON_PINS[i], onButtonEdge, (void *)(intptr_t)i, CHANGE);
+  }
+}
+
+int takePressedButton()
+{
+  noInterrupts();
+  int btn = pendingButton;
+  pendingButton = 0;
+  interrupts();
+  return btn;
 }
 
 void readIndoorSensor()
@@ -290,7 +355,9 @@ void fetchWeather()
                String(WEATHER_LAT, 4) + "&longitude=" + String(WEATHER_LON, 4) +
                "&current=temperature_2m,weather_code" +
                "&hourly=temperature_2m,weather_code&forecast_hours=26" +
-               "&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=5" +
+               "&daily=weather_code,temperature_2m_max,temperature_2m_min" +
+               ",apparent_temperature_max,apparent_temperature_min" +
+               ",precipitation_probability_max,precipitation_sum,sunrise,sunset&forecast_days=5" +
                "&timezone=auto";
   if (!http.begin(client, url))
     return;
@@ -308,7 +375,9 @@ void fetchWeather()
     filter["hourly"]["time"] = true;
     filter["hourly"]["temperature_2m"] = true;
     filter["hourly"]["weather_code"] = true;
-    filter["daily"]["weather_code"] = true;
+    for (const char *key : {"time", "weather_code", "apparent_temperature_max", "apparent_temperature_min",
+                            "precipitation_probability_max", "precipitation_sum", "sunrise", "sunset"})
+      filter["daily"][key] = true;
     filter["daily"]["temperature_2m_max"] = true;
     filter["daily"]["temperature_2m_min"] = true;
 
@@ -349,19 +418,35 @@ void fetchWeather()
       }
 
       const char *dowNames[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
-      time_t now;
-      time(&now);
-      struct tm *lt = localtime(&now);
-      int todayWday = lt ? lt->tm_wday : 0;
-
+      JsonObject daily = doc["daily"];
       for (int i = 0; i < 5; i++)
       {
-        strncpy(rtcState.days[i].dow, dowNames[(todayWday + i) % 7], 3);
-        rtcState.days[i].dow[3] = '\0';
-        rtcState.days[i].tempMax = doc["daily"]["temperature_2m_max"][i] | 0.0f;
-        rtcState.days[i].tempMin = doc["daily"]["temperature_2m_min"][i] | 0.0f;
-        rtcState.days[i].wmoCode = doc["daily"]["weather_code"][i] | 0;
+        DayForecast &d = rtcState.days[i];
+        // Weekday from the forecast's own date, so it is right with a test date too
+        struct tm t = {};
+        const char *date = daily["time"][i] | "";
+        d.dow[0] = '\0';
+        if (sscanf(date, "%d-%d-%d", &t.tm_year, &t.tm_mon, &t.tm_mday) == 3)
+        {
+          t.tm_year -= 1900;
+          t.tm_mon -= 1;
+          t.tm_hour = 12;
+          mktime(&t);
+          strcpy(d.dow, dowNames[t.tm_wday]);
+        }
+        d.tempMax = daily["temperature_2m_max"][i] | 0.0f;
+        d.tempMin = daily["temperature_2m_min"][i] | 0.0f;
+        d.feelsMax = daily["apparent_temperature_max"][i] | 0.0f;
+        d.feelsMin = daily["apparent_temperature_min"][i] | 0.0f;
+        d.pop = daily["precipitation_probability_max"][i] | 0;
+        d.precipMm = daily["precipitation_sum"][i] | 0.0f;
+        d.wmoCode = daily["weather_code"][i] | 0;
       }
+      // "YYYY-MM-DDTHH:MM" -> "HH:MM"
+      const char *rise = daily["sunrise"][0] | "";
+      const char *set = daily["sunset"][0] | "";
+      strlcpy(rtcState.sunrise, strlen(rise) >= 16 ? rise + 11 : "--:--", sizeof(rtcState.sunrise));
+      strlcpy(rtcState.sunset, strlen(set) >= 16 ? set + 11 : "--:--", sizeof(rtcState.sunset));
       Serial.printf("[MagTag] Weather: OUT=%.1fC", rtcState.outdoorTempC);
       for (const HourForecast &f : rtcState.slots)
         Serial.printf(" %02d:00=%.0fC", f.hour, f.tempC);
@@ -552,8 +637,17 @@ void fetchTextTvHeadlines()
           nl = content.length();
         String line = content.substring(pos, nl);
         line.trim();
-        if (line.length() > 12 && !line.startsWith("104") && line.indexOf("SVT Text") < 0)
+        // Headlines look like "Some headline..... 131"; other lines are topic
+        // titles or navigation. Keep the headline without dots and page number.
+        int len = line.length();
+        bool isHeadline = len > 12 && isDigit(line[len - 1]) && isDigit(line[len - 2]) &&
+                          isDigit(line[len - 3]) && line[len - 4] == ' ' &&
+                          !line.startsWith("Inrikes ");
+        if (isHeadline)
         {
+          line.remove(len - 4);
+          while (line.endsWith(".") || line.endsWith(" "))
+            line.remove(line.length() - 1);
           strncpy(rtcState.svtHeadlines[rtcState.svtCount++], line.c_str(), MAX_HEADLINE_LEN - 1);
           Serial.printf("[MagTag]   S%d: %s\n", rtcState.svtCount, line.c_str());
         }
@@ -567,22 +661,30 @@ void fetchTextTvHeadlines()
 // =============================================================================
 // Drawing Views
 // =============================================================================
-void drawClockText(int x, int y)
+// Border, title and clock shared by the news and forecast views (6pt font)
+void drawViewFrame(const char *title, int titleX = 8)
 {
-  struct tm ti;
-  if (!getLocalTime(&ti, 50))
-    return;
-  char buf[6];
-  snprintf(buf, sizeof(buf), "%02d:%02d", ti.tm_hour, ti.tm_min);
+  int w = display.width(), h = display.height();
+  display.drawRoundRect(2, 2, w - 4, h - 4, 4, EPD_BLACK);
+  display.drawRoundRect(3, 3, w - 6, h - 6, 3, EPD_BLACK);
+  display.setFont(&SpecialElite_Regular6pt8b);
   display.setTextSize(1);
-  display.setTextColor(EPD_BLACK, EPD_WHITE);
-  display.setCursor(x, y);
-  display.print(buf);
+  display.setTextWrap(false);
+  display.setTextColor(EPD_BLACK);
+  display.setCursor(titleX, 13);
+  display.print(title);
+  struct tm ti;
+  if (getLocalTime(&ti, 50))
+  {
+    display.setCursor(w - 42, 13);
+    display.printf("%02d:%02d", ti.tm_hour, ti.tm_min);
+  }
+  display.drawLine(4, 17, w - 4, 17, EPD_DARK);
 }
 
 void drawMainCalendarView()
 {
-  display.setRotation(2); // Landscape 296x128 on EAAMFGN
+  display.setRotation(0); // Landscape 296x128 (buttons below the screen)
   display.clearBuffer();
 
   // Thick (2px) outer borders matching the reference style
@@ -674,12 +776,17 @@ void drawMainCalendarView()
   int rx = RIGHT_PANEL_X + 5;
   display.setFont(&SpecialElite_Regular6pt8b);
   display.setTextColor(EPD_BLACK);
+  const int tempX = rx + 26; // Both values start here, just past the wider "OUT"
   display.setCursor(rx, 13);
-  display.printf("OUT %.1f\xB0"
+  display.print("OUT");
+  display.setCursor(tempX, 13);
+  display.printf("%.1f\xB0"
                  "C",
                  rtcState.outdoorTempC);
   display.setCursor(rx, 25);
-  display.printf("IN  %.1f\xB0"
+  display.print("IN");
+  display.setCursor(tempX, 25);
+  display.printf("%.1f\xB0"
                  "C",
                  rtcState.indoorTempC);
   display.drawLine(RIGHT_PANEL_X + 4, 29, SCREEN_W - 4, 29, EPD_DARK);
@@ -721,95 +828,264 @@ void drawMainCalendarView()
   display.display();
 }
 
-void drawVerticalForecastView()
+// Short enough (max 8 characters) for the landscape forecast
+const char *wmoDescription(int wmo)
 {
-  display.setRotation(1); // Portrait 128x296 on EAAMFGN
-  display.clearBuffer();
+  switch (wmo)
+  {
+  case 0: return "Clear";
+  case 1: return "Fair";
+  case 2: return "P.cloudy";
+  case 3: return "Cloudy";
+  case 45: case 48: return "Fog";
+  case 51: case 53: case 55: return "Drizzle";
+  case 56: case 57: case 66: case 67: return "Icy rain";
+  case 61: return "Lt rain";
+  case 63: return "Rain";
+  case 65: return "Hvy rain";
+  case 71: return "Lt snow";
+  case 73: case 77: return "Snow";
+  case 75: return "Hvy snow";
+  case 80: case 81: case 82: return "Showers";
+  case 85: case 86: return "Snow shw";
+  case 95: case 96: case 99: return "Thunder";
+  default: return "";
+  }
+}
 
-  display.drawRoundRect(2, 2, 124, 292, 4, EPD_BLACK);
-  display.setTextSize(1);
-  display.setTextColor(EPD_BLACK);
-  display.setCursor(10, 8);
-  display.print("FORECAST");
-  drawClockText(86, 8);
-  display.drawLine(4, 20, 124, 20, EPD_DARK);
+// Small filled triangle: up for sunrise, down for sunset
+void drawSunArrow(int x, int baseline, bool up)
+{
+  int top = baseline - 7, bottom = baseline - 1;
+  if (up)
+    display.fillTriangle(x, bottom, x + 6, bottom, x + 3, top, EPD_BLACK);
+  else
+    display.fillTriangle(x, top, x + 6, top, x + 3, bottom, EPD_BLACK);
+}
+
+// Rotation 0 = landscape (BTN_4), 1 or 3 = portrait (standing on either side).
+// Temperatures are "high/low (feels-like high/low)".
+void drawForecastView(int rotation)
+{
+  bool portrait = rotation != 0;
+  display.setRotation(rotation);
+  display.clearBuffer();
+  drawViewFrame(portrait ? "FORECAST" : "5-DAY FORECAST");
+
+  // Landscape columns are packed to the widest text in each, so the description
+  // gets all the space that is left.
+  enum { COL_TEMP, COL_FEELS, COL_POP, COL_MM, COLS };
+  char text[5][COLS][18];
+  int colX[COLS + 1];
+  int16_t bx, by;
+  uint16_t bw, bh;
+  for (int i = 0; i < 5; i++)
+  {
+    const DayForecast &d = rtcState.days[i];
+    snprintf(text[i][COL_TEMP], 18, "%ld/%ld\xB0", lroundf(d.tempMax), lroundf(d.tempMin));
+    snprintf(text[i][COL_FEELS], 18, "(%ld/%ld\xB0)", lroundf(d.feelsMax), lroundf(d.feelsMin));
+    snprintf(text[i][COL_POP], 18, "%d%%", d.pop);
+    snprintf(text[i][COL_MM], 18, d.precipMm < 9.95f ? "%.1fmm" : "%.0fmm", d.precipMm);
+  }
+  colX[0] = 55;
+  for (int c = 0; c < COLS; c++)
+  {
+    int widest = 0;
+    for (int i = 0; i < 5; i++)
+    {
+      display.getTextBounds(text[i][c], 0, 0, &bx, &by, &bw, &bh);
+      widest = max(widest, (int)bw);
+    }
+    colX[c + 1] = colX[c] + widest + 7;
+  }
 
   for (int i = 0; i < 5; i++)
   {
-    int y = 28 + i * 48;
-    display.setCursor(10, y + 12);
+    const DayForecast &d = rtcState.days[i];
+    WeatherIconId icon = wmoToIconId(d.wmoCode);
     display.setTextColor(EPD_BLACK);
-    display.print(rtcState.days[i].dow);
-    drawWeatherIcon(display, wmoToIconId(rtcState.days[i].wmoCode), 38, y, 28, EPD_BLACK, EPD_DARK, EPD_LIGHT);
-    display.setCursor(74, y + 6);
-    display.printf("%.0fC", rtcState.days[i].tempMax);
-    display.setCursor(74, y + 18);
-    display.setTextColor(EPD_DARK);
-    display.printf("%.0fC", rtcState.days[i].tempMin);
-    if (i < 4)
-      display.drawLine(8, y + 40, 120, y + 40, EPD_LIGHT);
+
+    if (portrait)
+    {
+      const int tx = 53;
+      int y = 18 + i * 49;
+      display.setCursor(8, y + 11);
+      display.print(d.dow);
+      display.setCursor(tx, y + 11);
+      display.print(wmoDescription(d.wmoCode));
+      // Icons with nothing falling below the cloud sit lower, clear of the weekday
+      int iconY = icon <= ICON_CLOUDY ? y + 5 : y + 1;
+      drawWeatherIcon(display, icon, 1, iconY, 52, EPD_BLACK, EPD_DARK, EPD_LIGHT);
+      display.setCursor(tx, y + 23);
+      display.print(text[i][COL_TEMP]);
+      display.setCursor(tx, y + 34);
+      display.print(text[i][COL_FEELS]);
+      display.setCursor(tx, y + 45);
+      display.printf("PoP %d%%", d.pop);
+      display.drawLine(6, y + 48, 121, y + 48, EPD_LIGHT);
+    }
+    else
+    {
+      int y = 19 + i * 18;
+      display.setCursor(8, y + 13);
+      display.print(d.dow);
+      drawWeatherIcon(display, icon, 33, y - 1, 20, EPD_BLACK, EPD_DARK, EPD_LIGHT);
+      for (int c = 0; c < COLS; c++)
+      {
+        display.setCursor(colX[c], y + 13);
+        display.print(text[i][c]);
+      }
+      // Description only if the whole word fits
+      const char *desc = wmoDescription(d.wmoCode);
+      display.getTextBounds(desc, 0, 0, &bx, &by, &bw, &bh);
+      if (colX[COLS] + (int)bw <= SCREEN_W - 6)
+      {
+        display.setCursor(colX[COLS], y + 13);
+        display.print(desc);
+      }
+    }
   }
 
-  display.setCursor(10, 274);
+  // Footer: today's sunrise and sunset, battery and last update
+  int base = portrait ? 276 : 121;
+  if (!portrait)
+    display.drawLine(4, 110, SCREEN_W - 4, 110, EPD_DARK);
+  display.setCursor(8, base);
+  display.print("Sun");
+  drawSunArrow(34, base, true);
+  display.setCursor(43, base);
+  display.print(rtcState.sunrise);
+  drawSunArrow(81, base, false);
+  display.setCursor(90, base);
+  display.print(rtcState.sunset);
+  display.setTextColor(EPD_DARK);
+  display.setCursor(portrait ? 8 : SCREEN_W - 72, portrait ? 288 : base);
+  display.printf("UPD %s", rtcState.lastUpdateHHMM);
   display.setTextColor(EPD_BLACK);
-  display.printf("%.2fV  UPD %s", rtcState.batteryVoltage, rtcState.lastUpdateHHMM);
+  display.setCursor(portrait ? 84 : 144, portrait ? 288 : base);
+  display.printf(portrait ? "%.2fV" : "BAT %.2fV", rtcState.batteryVoltage);
+  display.setFont(nullptr);
 
   display.display();
 }
 
-void drawNewsView(bool isGuardian, int pageOffset)
+// Splits text into lines of at most maxW pixels at spaces. Returns the number of
+// lines used; anything beyond maxLines is dropped and the last line ends in "..".
+int wrapText(const char *text, int maxW, String *lines, int maxLines)
 {
-  display.setRotation(0); // Upside down landscape 296x128 on EAAMFGN
+  int16_t bx, by;
+  uint16_t bw, bh;
+  int n = 0;
+  String rest = text;
+  while (rest.length() > 0 && n < maxLines)
+  {
+    int fit = 0; // Longest run of whole words that fits
+    int pos = 0;
+    while (pos < (int)rest.length())
+    {
+      int sp = rest.indexOf(' ', pos);
+      if (sp < 0)
+        sp = rest.length();
+      display.getTextBounds(rest.substring(0, sp).c_str(), 0, 0, &bx, &by, &bw, &bh);
+      if ((int)bw > maxW)
+        break;
+      fit = sp;
+      pos = sp + 1;
+    }
+    if (fit == 0) // One very long word: cut it (about 7 px per character)
+      fit = min((int)rest.length(), maxW / 7);
+    lines[n++] = rest.substring(0, fit);
+    rest = rest.substring(fit);
+    rest.trim();
+  }
+  if (rest.length() > 0 && n > 0)
+  {
+    String &last = lines[n - 1];
+    if (last.length() > 2)
+      last.remove(last.length() - 2);
+    last += "..";
+  }
+  return n;
+}
+
+// Draws as many headlines as fit, starting at `start`.
+// Returns the index of the first headline of the next page (0 after the last page).
+int drawNewsView(bool isGuardian, int start)
+{
+  display.setRotation(0);
   display.clearBuffer();
 
-  display.drawRoundRect(2, 2, SCREEN_W - 4, SCREEN_H - 4, 4, EPD_BLACK);
   if (isGuardian)
   {
-    drawGuardianLogo(display, 8, 5, EPD_BLACK, EPD_WHITE);
-    display.setTextColor(EPD_BLACK);
-    display.setTextSize(1);
-    display.setCursor(28, 9);
-    display.print("THE GUARDIAN - WORLD");
+    display.setFont(nullptr);
+    drawGuardianLogo(display, 7, 4, EPD_BLACK, EPD_WHITE);
   }
-  else
-  {
-    display.setTextColor(EPD_BLACK);
-    display.setTextSize(1);
-    display.setCursor(8, 9);
-    display.print("SVT TEXT / NYHETER");
-  }
-  drawClockText(SCREEN_W - 38, 9);
-  display.drawLine(4, 24, SCREEN_W - 4, 24, EPD_DARK);
+  drawViewFrame(isGuardian ? "THE GUARDIAN - WORLD" : "SVT TEXT - NYHETER", isGuardian ? 23 : 8);
 
   int count = isGuardian ? rtcState.guardianCount : rtcState.svtCount;
-  int y = 30;
-  for (int i = pageOffset; i < pageOffset + 3 && i < count; i++)
+  if (start >= count)
+    start = 0;
+  int y = 29;
+  int i = start;
+  for (; i < count; i++)
   {
     const char *hl = isGuardian ? rtcState.guardianHeadlines[i] : rtcState.svtHeadlines[i];
-    display.setCursor(8, y);
-    display.setTextColor(EPD_BLACK);
-    char line1[46], line2[46];
-    strncpy(line1, hl, 45);
-    line1[45] = '\0';
-    display.print(line1);
-    if (strlen(hl) > 45)
+    String lines[3];
+    int n = wrapText(hl, SCREEN_W - 26, lines, 3);
+    if (y + (n - 1) * 11 > 121)
+      break;
+    display.fillCircle(10, y - 3, 2, EPD_DARK);
+    for (int l = 0; l < n; l++)
     {
-      strncpy(line2, hl + 45, 45);
-      line2[45] = '\0';
-      display.setCursor(8, y + 10);
-      display.setTextColor(EPD_DARK);
-      display.print(line2);
+      display.setCursor(17, y);
+      display.print(lines[l]);
+      y += 11;
     }
-    y += 28;
-    if (i < pageOffset + 2)
-      display.drawLine(8, y - 4, SCREEN_W - 8, y - 4, EPD_LIGHT);
+    y += 4;
   }
-
-  display.setCursor(8, SCREEN_H - 12);
-  display.setTextColor(EPD_DARK);
-  display.printf("%.2fV  UPD %s", rtcState.batteryVoltage, rtcState.lastUpdateHHMM);
+  if (count == 0)
+  {
+    display.setCursor(8, 34);
+    display.print("No headlines");
+  }
+  display.setFont(nullptr);
 
   display.display();
+  return i < count ? i : 0;
+}
+
+// Draws the view picked with the buttons, or the portrait forecast when the
+// MagTag is standing on its side (rotation 1 or 3).
+void drawCurrentView(int rotation)
+{
+  if (rotation != 0)
+  {
+    drawForecastView(rotation);
+    return;
+  }
+  switch (rtcState.view)
+  {
+  case VIEW_GUARDIAN:
+  case VIEW_SVT:
+    rtcState.nextNewsStart = drawNewsView(rtcState.view == VIEW_GUARDIAN, rtcState.newsStart);
+    break;
+  case VIEW_FORECAST:
+    drawForecastView(0);
+    break;
+  default:
+    drawMainCalendarView();
+    break;
+  }
+}
+
+// Switches view; pressing the same news button again shows the next page.
+void selectView(int button)
+{
+  uint8_t view = button - 1;
+  rtcState.newsStart = (view == rtcState.view) ? rtcState.nextNewsStart : 0;
+  rtcState.nextNewsStart = 0;
+  rtcState.view = view;
+  Serial.printf("[MagTag] Button %d -> view %d (headline %d)\n", button, view, rtcState.newsStart);
 }
 
 // =============================================================================
@@ -833,8 +1109,52 @@ void checkAlarm()
   }
 }
 
-void enterDeepSleepUntilNextMinute()
+void writeAccelRegister(uint8_t reg, uint8_t value)
 {
+  Wire.beginTransmission(LIS3DH_I2C_ADDR);
+  Wire.write(reg);
+  Wire.write(value);
+  Wire.endTransmission();
+}
+
+// Puts the LIS3DH in low-power mode and, if armed, lets it pull ACCEL_INT_PIN low
+// once the MagTag has been turned (landscape <-> portrait) for about 0.5 s.
+// Same 5 m/s2 limits as detectRotation(). Returns true if the pin can be used to wake.
+bool setupTiltWake(bool armed)
+{
+  writeAccelRegister(LIS3DH_REG_INT1CFG, 0x00);  // Off while changing settings
+  writeAccelRegister(LIS3DH_REG_TEMPCFG, 0x00);  // ADC off
+  writeAccelRegister(LIS3DH_REG_CTRL4, 0x80);    // +-2 g, high resolution off
+  writeAccelRegister(LIS3DH_REG_CTRL1, 0x2F);    // 10 Hz, low power, X/Y/Z on
+  writeAccelRegister(LIS3DH_REG_CTRL2, 0x00);    // No high-pass filter
+  writeAccelRegister(LIS3DH_REG_CTRL3, 0x40);    // Motion interrupt 1 on the INT1 pin
+  writeAccelRegister(LIS3DH_REG_CTRL5, 0x00);    // Not latched
+  writeAccelRegister(LIS3DH_REG_CTRL6, 0x02);    // Active low, like the buttons
+  writeAccelRegister(LIS3DH_REG_INT1THS, 32);    // 32 * 16 mg = 0.51 g = 5 m/s2
+  writeAccelRegister(LIS3DH_REG_INT1DUR, 5);     // 5 samples at 10 Hz
+  if (!armed)
+    return false;
+
+  if (shownRotation == 0)
+    writeAccelRegister(LIS3DH_REG_INT1CFG, 0x86); // |X| high AND |Y| low: now on its side
+  else
+    writeAccelRegister(LIS3DH_REG_INT1CFG, 0x09); // |X| low OR |Y| high: no longer on its side
+
+  // Sleeping with the pin already low would wake us again at once
+  pinMode(ACCEL_INT_PIN, INPUT);
+  delay(5);
+  if (digitalRead(ACCEL_INT_PIN) == LOW)
+  {
+    writeAccelRegister(LIS3DH_REG_INT1CFG, 0x00);
+    return false;
+  }
+  return true;
+}
+
+// tiltWakeArmed = false leaves only the buttons and the minute timer
+void enterDeepSleepUntilNextMinute(bool tiltWakeArmed)
+{
+  bool tiltWake = setupTiltWake(tiltWakeArmed);
   struct tm ti;
   int sleepSec = 60;
   if (getLocalTime(&ti, 50))
@@ -844,10 +1164,18 @@ void enterDeepSleepUntilNextMinute()
       sleepSec += 60;
   }
   esp_sleep_enable_timer_wakeup((uint64_t)sleepSec * 1000000ULL);
-  // Wake on any of the 4 buttons (EXT1 low)
+  // Wake on any of the 4 buttons, or on the accelerometer (EXT1 low)
   uint64_t btnMask = (1ULL << BTN_1) | (1ULL << BTN_2) | (1ULL << BTN_3) | (1ULL << BTN_4);
-  esp_sleep_enable_ext1_wakeup(btnMask, ESP_EXT1_WAKEUP_ALL_LOW);
-  // esp_deep_sleep_start();
+  uint64_t wakePins = btnMask | (tiltWake ? (1ULL << ACCEL_INT_PIN) : 0);
+  esp_sleep_enable_ext1_wakeup(wakePins, ESP_EXT1_WAKEUP_ANY_LOW);
+  // The buttons need their pull-ups during sleep too, or they float and wake us
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+  for (uint8_t pin : BUTTON_PINS)
+  {
+    rtc_gpio_pullup_en((gpio_num_t)pin);
+    rtc_gpio_pulldown_dis((gpio_num_t)pin);
+  }
+  esp_deep_sleep_start();
 }
 
 // millis() of the last successful full update (used while staying awake in debug mode)
@@ -865,6 +1193,7 @@ void performFullUpdate()
     Serial.println("[MagTag] Weather done");
     fetchCalendar();
     Serial.printf("[MagTag] Calendar done (%d events)\n", rtcState.eventCount);
+    rtcState.newsStart = 0; // New headlines: start from the first page
     fetchGuardianHeadlines();
     Serial.printf("[MagTag] Guardian done (%d headlines)\n", rtcState.guardianCount);
     fetchTextTvHeadlines();
@@ -889,7 +1218,16 @@ void performFullUpdate()
 void setup()
 {
   Serial.begin(115200);
-  delay(1500);
+  // Timer, button and tilt wakes continue where we left off; anything else is a
+  // fresh start (power-on, reset or upload).
+  esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+  bool wokeFromSleep = wakeCause == ESP_SLEEP_WAKEUP_TIMER || wakeCause == ESP_SLEEP_WAKEUP_EXT1;
+  bool tiltWoke = wakeCause == ESP_SLEEP_WAKEUP_EXT1 &&
+                  (esp_sleep_get_ext1_wakeup_status() & (1ULL << ACCEL_INT_PIN));
+  setupButtons();
+  rtc_gpio_deinit((gpio_num_t)ACCEL_INT_PIN);
+  if (!wokeFromSleep)
+    delay(1500); // Time to open the serial monitor
   Serial.println("\n[MagTag] Booting...");
   Wire.begin();
 
@@ -897,7 +1235,11 @@ void setup()
   pinMode(NEOPIXEL_POWER_PIN, OUTPUT);
   digitalWrite(NEOPIXEL_POWER_PIN, HIGH);
 
-  applyTestDateTimeIfEnabled();
+  // The clock survives deep sleep but the time zone setting does not
+  setenv("TZ", TZ_INFO, 1);
+  tzset();
+  if (!wokeFromSleep)
+    applyTestDateTimeIfEnabled();
 
   Serial.println("[MagTag] Initializing display...");
   display.begin(THINKINK_GRAYSCALE4);
@@ -923,35 +1265,24 @@ void setup()
 
   checkAlarm();
 
+  bool tiltWakeArmed = true;
 #if FORCE_CALENDAR_MODE
+  tiltWakeArmed = false;
   Serial.println("[MagTag] FORCE_CALENDAR_MODE=1. Drawing calendar view...");
   drawMainCalendarView();
 #else
-  OrientationMode orient = detectOrientation();
-  int btn = checkPressedButton();
-  Serial.printf("[MagTag] Orientation=%d Button=%d. Drawing...\n", (int)orient, btn);
-
-  if (orient == ORIENT_PORTRAIT && btn > 0)
-  {
-    drawVerticalForecastView();
-  }
-  else if (orient == ORIENT_UPSIDE_DOWN)
-  {
-    if (btn == 1)
-      drawNewsView(true, 0);
-    else if (btn == 2)
-      drawNewsView(true, 3);
-    else if (btn == 3)
-      drawNewsView(false, 0);
-    else if (btn == 4)
-      drawNewsView(false, 3);
-    else
-      drawNewsView(true, 0);
-  }
-  else
-  {
-    drawMainCalendarView();
-  }
+  int btn = takePressedButton();
+  int previousRotation = shownRotation;
+  shownRotation = detectRotation();
+  // A tilt wake without a real turn (e.g. leaning right at the limit): ignore the
+  // accelerometer until the next minute so it can't keep waking us and drain the battery
+  if (tiltWoke && shownRotation == previousRotation)
+    tiltWakeArmed = false;
+  // Buttons are ignored on its side, where the forecast is always shown
+  if (btn > 0 && shownRotation == 0)
+    selectView(btn);
+  Serial.printf("[MagTag] View=%d Rotation=%d. Drawing...\n", rtcState.view, shownRotation);
+  drawCurrentView(shownRotation);
 #endif
 
 #if DEBUG_NO_DEEP_SLEEP
@@ -960,13 +1291,43 @@ void setup()
 #else
   Serial.println("[MagTag] Done. Entering deep sleep.");
   Serial.flush();
-  enterDeepSleepUntilNextMinute();
+  enterDeepSleepUntilNextMinute(tiltWakeArmed);
 #endif
 }
 
 void loop()
 {
 #if DEBUG_NO_DEEP_SLEEP
+  bool redraw = false;
+
+#if !FORCE_CALENDAR_MODE
+  // Buttons pick the view. On its side the forecast is always shown, so presses
+  // are ignored there.
+  int btn = takePressedButton();
+  if (btn > 0 && shownRotation == 0)
+  {
+    selectView(btn);
+    redraw = true;
+  }
+
+  // Turned on its side or back: react once the new position is held for ~0.6 s
+  static uint32_t lastTiltMs = 0;
+  static int candidate = 0, sameCount = 0;
+  if (millis() - lastTiltMs >= 200)
+  {
+    lastTiltMs = millis();
+    int rot = detectRotation();
+    sameCount = (rot == candidate) ? sameCount + 1 : 0;
+    candidate = rot;
+    if (rot != shownRotation && sameCount >= 3)
+    {
+      Serial.printf("[MagTag] Rotation %d -> %d\n", shownRotation, rot);
+      shownRotation = rot;
+      redraw = true;
+    }
+  }
+#endif
+
   static int lastMin = -1;
   struct tm ti;
   if (getLocalTime(&ti, 50))
@@ -989,9 +1350,18 @@ void loop()
         performFullUpdate();
         checkAlarm();
       }
-      drawMainCalendarView();
+      redraw = true;
     }
   }
-  delay(1000);
+
+  if (redraw)
+  {
+#if FORCE_CALENDAR_MODE
+    drawMainCalendarView();
+#else
+    drawCurrentView(shownRotation);
+#endif
+  }
+  delay(20);
 #endif
 }
