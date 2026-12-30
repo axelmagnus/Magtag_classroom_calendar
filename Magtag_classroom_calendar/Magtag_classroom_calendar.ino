@@ -114,7 +114,7 @@ struct RtcState
   int guardianCount;
   char svtHeadlines[MAX_HEADLINES][MAX_HEADLINE_LEN];
   int svtCount;
-  uint8_t view;  // ViewId picked with the buttons
+  uint8_t view;      // ViewId picked with the buttons
   int newsStart;     // First headline on the current news page
   int nextNewsStart; // First headline on the page after that
 };
@@ -822,7 +822,7 @@ void drawMainCalendarView()
   display.printf("BAT %.2fV", rtcState.batteryVoltage);
   display.setCursor(rx, 122);
   display.setTextColor(EPD_DARK);
-  display.printf("UPD %s", rtcState.lastUpdateHHMM);
+  display.printf("Update:%s", rtcState.lastUpdateHHMM);
   display.setFont(nullptr);
 
   display.display();
@@ -833,23 +833,52 @@ const char *wmoDescription(int wmo)
 {
   switch (wmo)
   {
-  case 0: return "Clear";
-  case 1: return "Fair";
-  case 2: return "P.cloudy";
-  case 3: return "Cloudy";
-  case 45: case 48: return "Fog";
-  case 51: case 53: case 55: return "Drizzle";
-  case 56: case 57: case 66: case 67: return "Icy rain";
-  case 61: return "Lt rain";
-  case 63: return "Rain";
-  case 65: return "Hvy rain";
-  case 71: return "Lt snow";
-  case 73: case 77: return "Snow";
-  case 75: return "Hvy snow";
-  case 80: case 81: case 82: return "Showers";
-  case 85: case 86: return "Snow shw";
-  case 95: case 96: case 99: return "Thunder";
-  default: return "";
+  case 0:
+    return "Clear";
+  case 1:
+    return "Fair";
+  case 2:
+    return "P.cloudy";
+  case 3:
+    return "Cloudy";
+  case 45:
+  case 48:
+    return "Fog";
+  case 51:
+  case 53:
+  case 55:
+    return "Drizzle";
+  case 56:
+  case 57:
+  case 66:
+  case 67:
+    return "Icy rain";
+  case 61:
+    return "Lt rain";
+  case 63:
+    return "Rain";
+  case 65:
+    return "Hvy rain";
+  case 71:
+    return "Lt snow";
+  case 73:
+  case 77:
+    return "Snow";
+  case 75:
+    return "Hvy snow";
+  case 80:
+  case 81:
+  case 82:
+    return "Showers";
+  case 85:
+  case 86:
+    return "Snow shw";
+  case 95:
+  case 96:
+  case 99:
+    return "Thunder";
+  default:
+    return "";
   }
 }
 
@@ -874,7 +903,14 @@ void drawForecastView(int rotation)
 
   // Landscape columns are packed to the widest text in each, so the description
   // gets all the space that is left.
-  enum { COL_TEMP, COL_FEELS, COL_POP, COL_MM, COLS };
+  enum
+  {
+    COL_TEMP,
+    COL_FEELS,
+    COL_POP,
+    COL_MM,
+    COLS
+  };
   char text[5][COLS][18];
   int colX[COLS + 1];
   int16_t bx, by;
@@ -960,7 +996,7 @@ void drawForecastView(int rotation)
   display.print(rtcState.sunset);
   display.setTextColor(EPD_DARK);
   display.setCursor(portrait ? 8 : SCREEN_W - 72, portrait ? 288 : base);
-  display.printf("UPD %s", rtcState.lastUpdateHHMM);
+  display.printf("Upd: %s", rtcState.lastUpdateHHMM);
   display.setTextColor(EPD_BLACK);
   display.setCursor(portrait ? 84 : 144, portrait ? 288 : base);
   display.printf(portrait ? "%.2fV" : "BAT %.2fV", rtcState.batteryVoltage);
@@ -1122,16 +1158,16 @@ void writeAccelRegister(uint8_t reg, uint8_t value)
 // Same 5 m/s2 limits as detectRotation(). Returns true if the pin can be used to wake.
 bool setupTiltWake(bool armed)
 {
-  writeAccelRegister(LIS3DH_REG_INT1CFG, 0x00);  // Off while changing settings
-  writeAccelRegister(LIS3DH_REG_TEMPCFG, 0x00);  // ADC off
-  writeAccelRegister(LIS3DH_REG_CTRL4, 0x80);    // +-2 g, high resolution off
-  writeAccelRegister(LIS3DH_REG_CTRL1, 0x2F);    // 10 Hz, low power, X/Y/Z on
-  writeAccelRegister(LIS3DH_REG_CTRL2, 0x00);    // No high-pass filter
-  writeAccelRegister(LIS3DH_REG_CTRL3, 0x40);    // Motion interrupt 1 on the INT1 pin
-  writeAccelRegister(LIS3DH_REG_CTRL5, 0x00);    // Not latched
-  writeAccelRegister(LIS3DH_REG_CTRL6, 0x02);    // Active low, like the buttons
-  writeAccelRegister(LIS3DH_REG_INT1THS, 32);    // 32 * 16 mg = 0.51 g = 5 m/s2
-  writeAccelRegister(LIS3DH_REG_INT1DUR, 5);     // 5 samples at 10 Hz
+  writeAccelRegister(LIS3DH_REG_INT1CFG, 0x00); // Off while changing settings
+  writeAccelRegister(LIS3DH_REG_TEMPCFG, 0x00); // ADC off
+  writeAccelRegister(LIS3DH_REG_CTRL4, 0x80);   // +-2 g, high resolution off
+  writeAccelRegister(LIS3DH_REG_CTRL1, 0x2F);   // 10 Hz, low power, X/Y/Z on
+  writeAccelRegister(LIS3DH_REG_CTRL2, 0x00);   // No high-pass filter
+  writeAccelRegister(LIS3DH_REG_CTRL3, 0x40);   // Motion interrupt 1 on the INT1 pin
+  writeAccelRegister(LIS3DH_REG_CTRL5, 0x00);   // Not latched
+  writeAccelRegister(LIS3DH_REG_CTRL6, 0x02);   // Active low, like the buttons
+  writeAccelRegister(LIS3DH_REG_INT1THS, 32);   // 32 * 16 mg = 0.51 g = 5 m/s2
+  writeAccelRegister(LIS3DH_REG_INT1DUR, 5);    // 5 samples at 10 Hz
   if (!armed)
     return false;
 
