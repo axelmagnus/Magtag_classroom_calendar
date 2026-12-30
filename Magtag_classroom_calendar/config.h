@@ -4,6 +4,12 @@
 // MagTag Classroom Calendar — Configuration
 // =============================================================================
 
+// Set to 1 while debugging over USB Serial (disables deep sleep).
+#define DEBUG_NO_DEEP_SLEEP 1
+
+// Set to 1 to force main calendar view (ignores LIS3DH orientation).
+#define FORCE_CALENDAR_MODE 1
+
 // WiFi / full data refresh interval (minutes).
 // Between full refreshes, the clock uses dead-reckoning from the ESP32-S2 RTC
 // and wakes once per minute (no WiFi) for a partial clock update.
@@ -21,21 +27,26 @@
 // NTP server used only during full WiFi syncs.
 #define NTP_SERVER "pool.ntp.org"
 
-// Open-Meteo location (default: Stockholm — override in config or secrets).
-#define WEATHER_LAT 59.3293
-#define WEATHER_LON 18.0686
+// Open-Meteo location (Malmö)
+#define CITY_NAME   "Malmo"
+#define WEATHER_LAT 55.6050
+#define WEATHER_LON 13.0038
 
 // =============================================================================
 // Test Date / Time Override (for bench testing without waiting for events)
 // =============================================================================
 // Set USE_TEST_DATETIME to 1 to force a fixed date/time (no NTP override).
+// Keep 0 to use today's real date & time from NTP (including UPD HH:MM).
 #define USE_TEST_DATETIME 0
-#define TEST_YEAR   2026
-#define TEST_MONTH  12
-#define TEST_DAY    29
-#define TEST_HOUR   10
+#define TEST_YEAR   2027
+#define TEST_MONTH  1
+#define TEST_DAY    25
+#define TEST_HOUR   8
 #define TEST_MINUTE 12
 #define TEST_SECOND 0
+
+// Optional: override ONLY the calendar fetch date (leave "" for today).
+#define TEST_CALENDAR_DATE "2027-01-25"
 
 // =============================================================================
 // Hardware Pins (Adafruit MagTag — ESP32-S2)
@@ -67,10 +78,13 @@
 #define SCREEN_W 296
 #define SCREEN_H 128
 
-// Panel split for main calendar view
-#define LEFT_PANEL_W 184
+// Panel split for main calendar view (right panel 89px)
+#define LEFT_PANEL_W 207
 #define RIGHT_PANEL_X LEFT_PANEL_W
 #define RIGHT_PANEL_W (SCREEN_W - LEFT_PANEL_W)
+
+// Set to 1 to temporarily simulate sunny (AM), rain (MID), snow (PM) icons & -22C
+#define SIMULATE_WEATHER_ICONS 0
 
 // Full grayscale refresh cadence (every N full WiFi updates) to clear ghosting
 #define FULL_REFRESH_EVERY_N_UPDATES 1

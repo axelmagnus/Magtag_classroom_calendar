@@ -1,6 +1,6 @@
 # MagTag Classroom Calendar
 
-An **Adafruit MagTag** (ESP32-S2, 2.9" 296×128 4-level grayscale e-ink) adaptation of [4.2_Eink_calendar](https://github.com/axelmagnus/4.2_Eink_calendar).
+An **Adafruit MagTag** (ESP32-S2, 2.9" 296×128 4-level grayscale e-ink) classroom calendar, weather, and news display.
 
 ## Features
 
@@ -20,7 +20,7 @@ An **Adafruit MagTag** (ESP32-S2, 2.9" 296×128 4-level grayscale e-ink) adaptat
 
 ## Setup
 
-1. Copy `Magtag_classroom_calendar/secrets.h.example` to `Magtag_classroom_calendar/secrets.h` and fill in your WiFi credentials, Google Apps Script `CALENDAR_URL`, and `GUARDIAN_API_KEY`. (`secrets.h` is git-ignored.)
+1. Copy `Magtag_classroom_calendar/secrets.h.example` to `Magtag_classroom_calendar/secrets.h` and fill in your WiFi credentials and Google Apps Script `CALENDAR_URL`. (`secrets.h` is git-ignored.)
 2. In **Arduino IDE**, select board **Adafruit MagTag 2.9"**.
 3. Install libraries via Library Manager:
    * `Adafruit ThinkInk` (and `Adafruit EPD` / `Adafruit GFX`)
@@ -31,7 +31,7 @@ An **Adafruit MagTag** (ESP32-S2, 2.9" 296×128 4-level grayscale e-ink) adaptat
 
 ## Fonts to Convert (Optional)
 
-The sketch compiles immediately with Adafruit GFX's built-in font. To match the **Special Elite** look from `4.2_Eink_calendar` with Swedish characters (`° å ä ö Å Ä Ö`), convert `SpecialElite-Regular.ttf` to 8-bit Latin-1 (`0x20`–`0xFF`) headers using `fontconvert`:
+The sketch compiles immediately with Adafruit GFX's built-in font. To use **Special Elite** with Swedish characters (`° å ä ö Å Ä Ö`), convert `SpecialElite-Regular.ttf` to 8-bit Latin-1 (`0x20`–`0xFF`) headers using `fontconvert`:
 
 ```bash
 ./fontconvert SpecialElite-Regular.ttf 6  0x20 0xFF > SpecialElite_6pt.h

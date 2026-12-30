@@ -43,11 +43,10 @@
   #warning "Using secrets.h.example — copy to secrets.h with your real credentials."
 #endif
 
-// Optional custom Special Elite Latin-1 GFX fonts (see README.md for conversion).
-// Uncomment once you place the generated .h files in this folder:
-// #include "SpecialElite_6pt.h"
-// #include "SpecialElite_9pt.h"
-// #include "SpecialElite_12pt.h"
+// Custom 8-bit Latin-1 Special Elite GFX fonts
+#include "fonts/SpecialElite_Regular6pt8b.h"
+#include "fonts/SpecialElite_Regular9pt8b.h"
+#include "fonts/SpecialElite_Regular12pt8b.h"
 
 // Adafruit MagTag 2.9" 4-level grayscale display pins
 #define EPD_CS      8
@@ -55,7 +54,7 @@
 #define EPD_RESET   6
 #define EPD_BUSY    5
 
-ThinkInk_290_Grayscale4_T5 display(EPD_DC, EPD_RESET, EPD_CS, -1, EPD_BUSY);
+ThinkInk_290_Grayscale4_EAAMFGN display(EPD_DC, EPD_RESET, EPD_CS, -1, EPD_BUSY);
 Adafruit_LIS3DH lis = Adafruit_LIS3DH();
 Adafruit_SHT4x sht4 = Adafruit_SHT4x();
 
@@ -128,15 +127,14 @@ String utf8ToLatin1(const String &in) {
 }
 
 float readBatteryVoltage() {
-  analogReadResolution(12);
-  uint32_t sum = 0;
+  uint32_t sumMv = 0;
   for (int i = 0; i < 8; i++) {
-    sum += analogRead(BATT_MONITOR_PIN);
+    sumMv += analogReadMilliVolts(BATT_MONITOR_PIN);
     delay(2);
   }
-  float avg = sum / 8.0f;
-  // MagTag uses a 2:1 voltage divider on a 3.3V reference
-  return (avg / 4095.0f) * 3.3f * 2.0f;
+  float avgMv = sumMv / 8.0f;
+  // MagTag has a 2:1 voltage divider on BATT_MONITOR_PIN
+  return (avgMv * 2.0f) / 1000.0f;
 }
 
 int parseHHMMToMin(const char *hhmm) {
@@ -192,6 +190,7 @@ int checkPressedButton() {
 
 void readIndoorSensor() {
   if (!sht4.begin(&Wire)) {
+    Serial.println("[MagTag] SHT41 not found on I2C");
     return;
   }
   sht4.setPrecision(SHT4X_HIGH_PRECISION);
@@ -199,6 +198,7 @@ void readIndoorSensor() {
   if (sht4.getEvent(&humidity, &temp)) {
     rtcState.indoorTempC = temp.temperature;
     rtcState.indoorRH = humidity.relative_humidity;
+    Serial.printf("[MagTag] Indoor SHT41: %.1fC  %.0f%% RH\n", rtcState.indoorTempC, rtcState.indoorRH);
   }
 }
 
@@ -231,13 +231,30 @@ void fetchWeather() {
   String url = String("https://api.open-meteo.com/v1/forecast?latitude=") +
                String(WEATHER_LAT, 4) + "&longitude=" + String(WEATHER_LON, 4) +
                "&current=temperature_2m,weather_code" +
-               "&hourly=temperature_2m,weather_code" +
-               "&daily=weather_code,temperature_2m_max,temperature_2m_min" +
-               "&timezone=auto&forecast_days=5";
+               "&hourly=temperature_2m,weather_code&forecast_hours=24" +
+               "&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=5" +
+               "&timezone=auto";
   if (!http.begin(client, url)) return;
-  if (http.GET() == 200) {
-    StaticJsonDocument<16384> doc;
-    if (!deserializeJson(doc, http.getStream())) {
+  int code = http.GET();
+  Serial.printf("[MagTag] Weather HTTP %d\n", code);
+  if (code == 200) {
+    // Use a filter so ArduinoJson only keeps the fields we need (saves RAM).
+    StaticJsonDocument<512> filter;
+    filter["current"]["temperature_2m"] = true;
+    filter["current"]["weather_code"] = true;
+    filter["hourly"]["temperature_2m"] = true;
+    filter["hourly"]["weather_code"] = true;
+    filter["daily"]["weather_code"] = true;
+    filter["daily"]["temperature_2m_max"] = true;
+    filter["daily"]["temperature_2m_min"] = true;
+
+    String body = http.getString();
+    DynamicJsonDocument doc(16384);
+    DeserializationError err = deserializeJson(doc, body,
+                                               DeserializationOption::Filter(filter));
+    if (err) {
+      Serial.printf("[MagTag] Weather JSON err: %s\n", err.c_str());
+    } else {
       rtcState.outdoorTempC = doc["current"]["temperature_2m"] | 0.0f;
       // AM (~08:00), Midday (~12:00), PM (~17:00)
       rtcState.amTempC  = doc["hourly"]["temperature_2m"][8]  | 0.0f;
@@ -260,6 +277,8 @@ void fetchWeather() {
         rtcState.days[i].tempMin = doc["daily"]["temperature_2m_min"][i] | 0.0f;
         rtcState.days[i].wmoCode = doc["daily"]["weather_code"][i] | 0;
       }
+      Serial.printf("[MagTag] Weather: OUT=%.1fC AM=%.0fC MID=%.0fC PM=%.0fC\n",
+                    rtcState.outdoorTempC, rtcState.amTempC, rtcState.midTempC, rtcState.pmTempC);
     }
   }
   http.end();
@@ -269,12 +288,37 @@ void fetchCalendar() {
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
-  String url = String(CALENDAR_URL);
+  struct tm ti;
+  char dateBuf[11] = "";
+  if (getLocalTime(&ti, 50)) {
+    snprintf(dateBuf, sizeof(dateBuf), "%04d-%02d-%02d", ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday);
+  }
+  String url = String(CALENDAR_URL) + "?cals=" + CALENDAR_IDS;
+  if (strlen(TEST_CALENDAR_DATE) > 0) {
+    url += "&date=";
+    url += TEST_CALENDAR_DATE;
+  } else if (USE_TEST_DATETIME && strlen(dateBuf) == 10) {
+    url += "&date=";
+    url += dateBuf;
+  }
+  if (strlen(FILTER_LOCATION) > 0) {
+    url += "&loc=";
+    url += FILTER_LOCATION;
+  }
+  Serial.printf("[MagTag] Active date: %s\n", strlen(dateBuf) ? dateBuf : "unknown");
+  Serial.printf("[MagTag] Calendar URL: %s\n", url.c_str());
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   if (!http.begin(client, url)) return;
-  if (http.GET() == 200) {
+  int code = http.GET();
+  Serial.printf("[MagTag] Calendar HTTP %d\n", code);
+  if (code == 200) {
+    String body = http.getString();
+    Serial.printf("[MagTag] Calendar body (%d bytes): %.180s\n", body.length(), body.c_str());
     StaticJsonDocument<8192> doc;
-    if (!deserializeJson(doc, http.getStream())) {
+    DeserializationError err = deserializeJson(doc, body);
+    if (err) {
+      Serial.printf("[MagTag] Calendar JSON err: %s\n", err.c_str());
+    } else {
       JsonArray arr = doc.is<JsonArray>() ? doc.as<JsonArray>() : doc["events"].as<JsonArray>();
       rtcState.eventCount = 0;
       for (JsonObject ev : arr) {
@@ -297,6 +341,7 @@ void fetchCalendar() {
         dst.endHHMM[MAX_TIME_LEN - 1] = '\0';
         dst.startMinOfDay = parseHHMMToMin(dst.startHHMM);
         dst.endMinOfDay   = parseHHMMToMin(dst.endHHMM);
+        Serial.printf("[MagTag]   -> %s-%s %s\n", dst.startHHMM, dst.endHHMM, dst.title);
       }
     }
   }
@@ -304,40 +349,79 @@ void fetchCalendar() {
 }
 
 void fetchGuardianHeadlines() {
-  if (String(GUARDIAN_API_KEY) == "YOUR_GUARDIAN_API_KEY") return;
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
-  String url = String("https://content.guardianapis.com/world?page-size=6&api-key=") +
-               GUARDIAN_API_KEY;
+  const char *url = "https://www.theguardian.com/world/rss";
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   if (!http.begin(client, url)) return;
   if (http.GET() == 200) {
-    StaticJsonDocument<8192> doc;
-    if (!deserializeJson(doc, http.getStream())) {
-      JsonArray results = doc["response"]["results"].as<JsonArray>();
-      rtcState.guardianCount = 0;
-      for (JsonObject item : results) {
-        if (rtcState.guardianCount >= MAX_HEADLINES) break;
-        String t = utf8ToLatin1(String(item["webTitle"] | ""));
-        strncpy(rtcState.guardianHeadlines[rtcState.guardianCount++], t.c_str(), MAX_HEADLINE_LEN - 1);
-      }
+    String xml = http.getString();
+    rtcState.guardianCount = 0;
+    int pos = 0;
+    while (rtcState.guardianCount < MAX_HEADLINES) {
+      int itemStart = xml.indexOf("<item>", pos);
+      if (itemStart < 0) break;
+      int titleStart = xml.indexOf("<title>", itemStart);
+      int titleEnd   = xml.indexOf("</title>", titleStart);
+      if (titleStart < 0 || titleEnd < 0) break;
+      String t = xml.substring(titleStart + 7, titleEnd);
+      t.replace("<![CDATA[", "");
+      t.replace("]]>", "");
+      t.replace("&amp;", "&");
+      t.replace("&apos;", "'");
+      t.replace("&#x27;", "'");
+      t.replace("&quot;", "\"");
+      t.trim();
+      t = utf8ToLatin1(t);
+      strncpy(rtcState.guardianHeadlines[rtcState.guardianCount++], t.c_str(), MAX_HEADLINE_LEN - 1);
+      Serial.printf("[MagTag]   G%d: %s\n", rtcState.guardianCount, t.c_str());
+      pos = titleEnd + 8;
     }
   }
   http.end();
+}
+
+String stripHtmlTags(const String &in) {
+  String out;
+  out.reserve(in.length());
+  bool inTag = false;
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '<') {
+      inTag = true;
+    } else if (c == '>') {
+      inTag = false;
+    } else if (!inTag) {
+      out += c;
+    }
+  }
+  out.replace("&amp;", "&");
+  out.replace("&lt;", "<");
+  out.replace("&gt;", ">");
+  out.replace("&quot;", "\"");
+  out.replace("&nbsp;", " ");
+  return out;
 }
 
 void fetchTextTvHeadlines() {
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
-  // Page 104 = Inrikes / news headlines on SVT Text
+  // Page 104 = Utrikes / news headlines on SVT Text
   String url = "https://api.texttv.nu/api/get/104?app=magtag_calendar";
   if (!http.begin(client, url)) return;
-  if (http.GET() == 200) {
+  int code = http.GET();
+  Serial.printf("[MagTag] SVT HTTP %d\n", code);
+  if (code == 200) {
+    String body = http.getString();
     StaticJsonDocument<8192> doc;
-    if (!deserializeJson(doc, http.getStream())) {
-      String content = doc[0]["content"][0] | "";
-      content = utf8ToLatin1(content);
+    DeserializationError err = deserializeJson(doc, body);
+    if (err) {
+      Serial.printf("[MagTag] SVT JSON err: %s\n", err.c_str());
+    } else {
+      String rawHtml = doc[0]["content"][0] | "";
+      String content = utf8ToLatin1(stripHtmlTags(rawHtml));
       rtcState.svtCount = 0;
       int pos = 0;
       while (pos < (int)content.length() && rtcState.svtCount < MAX_HEADLINES) {
@@ -345,8 +429,9 @@ void fetchTextTvHeadlines() {
         if (nl < 0) nl = content.length();
         String line = content.substring(pos, nl);
         line.trim();
-        if (line.length() > 10) {
+        if (line.length() > 12 && !line.startsWith("104") && line.indexOf("SVT Text") < 0) {
           strncpy(rtcState.svtHeadlines[rtcState.svtCount++], line.c_str(), MAX_HEADLINE_LEN - 1);
+          Serial.printf("[MagTag]   S%d: %s\n", rtcState.svtCount, line.c_str());
         }
         pos = nl + 1;
       }
@@ -370,26 +455,30 @@ void drawClockText(int x, int y) {
 }
 
 void drawMainCalendarView() {
-  display.setRotation(1); // Landscape 296x128
+  display.setRotation(2); // Landscape 296x128 on EAAMFGN
   display.clearBuffer();
 
-  // Outer borders matching the reference style
+  // Thick (2px) outer borders matching the reference style
   display.drawRoundRect(2, 2, LEFT_PANEL_W - 4, SCREEN_H - 4, 4, EPD_BLACK);
+  display.drawRoundRect(3, 3, LEFT_PANEL_W - 6, SCREEN_H - 6, 3, EPD_BLACK);
   display.drawRoundRect(RIGHT_PANEL_X + 2, 2, RIGHT_PANEL_W - 4, SCREEN_H - 4, 4, EPD_BLACK);
+  display.drawRoundRect(RIGHT_PANEL_X + 3, 3, RIGHT_PANEL_W - 6, SCREEN_H - 6, 3, EPD_BLACK);
 
   struct tm ti;
   getLocalTime(&ti, 50);
   int nowMin = ti.tm_hour * 60 + ti.tm_min;
 
-  // Header & small clock in left panel
+  // Header: date & small clock in left panel
+  display.setFont(&SpecialElite_Regular6pt8b);
   display.setTextColor(EPD_BLACK);
   display.setTextSize(1);
-  display.setCursor(8, 6);
-  display.print("SCHEDULE");
-  drawClockText(LEFT_PANEL_W - 38, 6);
+  display.setCursor(8, 13);
+  display.printf("%04d-%02d-%02d", ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday);
+  display.setCursor(LEFT_PANEL_W - 42, 13);
+  display.printf("%02d:%02d", ti.tm_hour, ti.tm_min);
   display.drawLine(4, 17, LEFT_PANEL_W - 4, 17, EPD_DARK);
 
-  // Find ongoing event (gets the BIGGEST font)
+  // Find ongoing event (TIMES in BIGGEST font, title smaller underneath)
   int ongoingIdx = -1;
   for (int i = 0; i < rtcState.eventCount; i++) {
     if (nowMin >= rtcState.events[i].startMinOfDay && nowMin < rtcState.events[i].endMinOfDay) {
@@ -398,42 +487,41 @@ void drawMainCalendarView() {
     }
   }
 
-  int y = 22;
+  int y = 38;
   if (ongoingIdx >= 0) {
     CalendarEvent &ev = rtcState.events[ongoingIdx];
+    display.setFont(&SpecialElite_Regular12pt8b);
     display.setTextColor(EPD_BLACK);
-    display.setTextSize(2);
-    display.setCursor(8, y);
-    // Truncate neatly for 2x built-in font (~14 chars across 168px)
-    char shortTitle[15];
-    strncpy(shortTitle, ev.title, 14);
-    shortTitle[14] = '\0';
-    display.print(shortTitle);
-    y += 18;
-
-    display.setTextSize(1);
-    display.setTextColor(EPD_DARK);
     display.setCursor(8, y);
     display.printf("%s-%s", ev.startHHMM, ev.endHHMM);
-    y += 12;
+    y += 14;
+
+    display.setFont(&SpecialElite_Regular6pt8b);
+    display.setTextColor(EPD_DARK);
+    display.setCursor(8, y);
+    char shortTitle[32];
+    strncpy(shortTitle, ev.title, 31);
+    shortTitle[31] = '\0';
+    display.print(shortTitle);
+    y += 7;
     display.drawLine(6, y, LEFT_PANEL_W - 6, y, EPD_LIGHT);
-    y += 5;
+    y += 13;
   }
 
-  // Upcoming events list (smaller font)
-  display.setTextSize(1);
+  // Upcoming events list (smaller 6pt font, up to 6 events)
+  display.setFont(&SpecialElite_Regular6pt8b);
   display.setTextColor(EPD_BLACK);
   int drawn = 0;
-  for (int i = 0; i < rtcState.eventCount && y < SCREEN_H - 12 && drawn < 5; i++) {
+  for (int i = 0; i < rtcState.eventCount && y < SCREEN_H - 5 && drawn < 6; i++) {
     if (i == ongoingIdx) continue;
     if (rtcState.events[i].endMinOfDay <= nowMin) continue;
     display.setCursor(8, y);
-    display.printf("%s ", rtcState.events[i].startHHMM);
-    char t[22];
-    strncpy(t, rtcState.events[i].title, 21);
-    t[21] = '\0';
+    display.printf("%s-%s ", rtcState.events[i].startHHMM, rtcState.events[i].endHHMM);
+    char t[19];
+    strncpy(t, rtcState.events[i].title, 18);
+    t[18] = '\0';
     display.print(t);
-    y += 11;
+    y += 12;
     drawn++;
   }
   if (drawn == 0 && ongoingIdx < 0) {
@@ -442,43 +530,49 @@ void drawMainCalendarView() {
   }
 
   // Right panel: Outdoor / Indoor temps
-  int rx = RIGHT_PANEL_X + 8;
-  display.setTextSize(1);
+  int rx = RIGHT_PANEL_X + 5;
+  display.setFont(&SpecialElite_Regular6pt8b);
   display.setTextColor(EPD_BLACK);
-  display.setCursor(rx, 6);
-  display.printf("OUT %.1fC", rtcState.outdoorTempC);
-  display.setCursor(rx, 17);
-  display.printf("IN  %.1fC", rtcState.indoorTempC);
-  display.drawLine(RIGHT_PANEL_X + 4, 28, SCREEN_W - 4, 28, EPD_DARK);
+  display.setCursor(rx, 13);
+  display.printf("OUT %.1f\xB0" "C", rtcState.outdoorTempC);
+  display.setCursor(rx, 25);
+  display.printf("IN  %.1f\xB0" "C", rtcState.indoorTempC);
+  display.drawLine(RIGHT_PANEL_X + 4, 29, SCREEN_W - 4, 29, EPD_DARK);
 
   // AM / MID / PM rows with grayscale weather icons
   const char *labels[] = { "AM ", "MID", "PM " };
+#if SIMULATE_WEATHER_ICONS
+  float temps[] = { rtcState.amTempC, rtcState.midTempC, -22.0f };
+  int wmos[] = { 0, 61, 71 }; // Simulated: sunny, rain, snow
+#else
   float temps[] = { rtcState.amTempC, rtcState.midTempC, rtcState.pmTempC };
   int wmos[] = { rtcState.amWmo, rtcState.midWmo, rtcState.pmWmo };
+#endif
   for (int i = 0; i < 3; i++) {
     int ry = 33 + i * 22;
-    display.setCursor(rx, ry + 6);
+    display.setCursor(rx, ry + 13);
     display.setTextColor(EPD_BLACK);
     display.print(labels[i]);
-    drawWeatherIcon(display, wmoToIconId(wmos[i]), rx + 26, ry, 20, EPD_BLACK, EPD_DARK, EPD_LIGHT);
-    display.setCursor(rx + 54, ry + 6);
-    display.printf("%.0fC", temps[i]);
+    drawWeatherIcon(display, wmoToIconId(wmos[i]), rx + 23, ry, 20, EPD_BLACK, EPD_DARK, EPD_LIGHT);
+    display.setCursor(rx + 45, ry + 13);
+    display.printf("%.0f\xB0" "C", temps[i]);
   }
 
   // Bottom of right panel: Battery voltage ONLY + last update time
   display.drawLine(RIGHT_PANEL_X + 4, 100, SCREEN_W - 4, 100, EPD_DARK);
-  display.setCursor(rx, 104);
+  display.setCursor(rx, 111);
   display.setTextColor(EPD_BLACK);
   display.printf("BAT %.2fV", rtcState.batteryVoltage);
-  display.setCursor(rx, 114);
+  display.setCursor(rx, 122);
   display.setTextColor(EPD_DARK);
   display.printf("UPD %s", rtcState.lastUpdateHHMM);
+  display.setFont(nullptr);
 
   display.display();
 }
 
 void drawVerticalForecastView() {
-  display.setRotation(0); // Portrait 128x296
+  display.setRotation(1); // Portrait 128x296 on EAAMFGN
   display.clearBuffer();
 
   display.drawRoundRect(2, 2, 124, 292, 4, EPD_BLACK);
@@ -511,7 +605,7 @@ void drawVerticalForecastView() {
 }
 
 void drawNewsView(bool isGuardian, int pageOffset) {
-  display.setRotation(3); // Upside down landscape 296x128
+  display.setRotation(0); // Upside down landscape 296x128 on EAAMFGN
   display.clearBuffer();
 
   display.drawRoundRect(2, 2, SCREEN_W - 4, SCREEN_H - 4, 4, EPD_BLACK);
@@ -584,7 +678,7 @@ void enterDeepSleepUntilNextMinute() {
   // Wake on any of the 4 buttons (EXT1 low)
   uint64_t btnMask = (1ULL << BTN_1) | (1ULL << BTN_2) | (1ULL << BTN_3) | (1ULL << BTN_4);
   esp_sleep_enable_ext1_wakeup(btnMask, ESP_EXT1_WAKEUP_ALL_LOW);
-  esp_deep_sleep_start();
+  //esp_deep_sleep_start();
 }
 
 // =============================================================================
@@ -592,6 +686,8 @@ void enterDeepSleepUntilNextMinute() {
 // =============================================================================
 void setup() {
   Serial.begin(115200);
+  delay(1500);
+  Serial.println("\n[MagTag] Booting...");
   Wire.begin();
 
   // Disable NeoPixels to save power
@@ -600,9 +696,11 @@ void setup() {
 
   applyTestDateTimeIfEnabled();
 
+  Serial.println("[MagTag] Initializing display...");
   display.begin(THINKINK_GRAYSCALE4);
 
   rtcState.batteryVoltage = readBatteryVoltage();
+  Serial.printf("[MagTag] Battery: %.2fV\n", rtcState.batteryVoltage);
   readIndoorSensor();
 
   time_t nowEpoch;
@@ -612,12 +710,18 @@ void setup() {
                         (nowEpoch - rtcState.lastFullUpdateEpoch) >= (FULL_UPDATE_INTERVAL_MINUTES * 60);
 
   if (needFullUpdate) {
+    Serial.println("[MagTag] Connecting WiFi...");
     if (connectWiFi()) {
+      Serial.println("[MagTag] WiFi connected. Syncing NTP & fetching data...");
       syncNtpTime();
       fetchWeather();
+      Serial.println("[MagTag] Weather done");
       fetchCalendar();
+      Serial.printf("[MagTag] Calendar done (%d events)\n", rtcState.eventCount);
       fetchGuardianHeadlines();
+      Serial.printf("[MagTag] Guardian done (%d headlines)\n", rtcState.guardianCount);
       fetchTextTvHeadlines();
+      Serial.printf("[MagTag] SVT Text done (%d headlines)\n", rtcState.svtCount);
       WiFi.disconnect(true);
       WiFi.mode(WIFI_OFF);
 
@@ -628,13 +732,22 @@ void setup() {
       }
       rtcState.valid = true;
       rtcState.updateCount++;
+    } else {
+      Serial.println("[MagTag] WiFi FAILED!");
     }
+  } else {
+    Serial.println("[MagTag] Skipping WiFi (dead-reckoning wake)");
   }
 
   checkAlarm();
 
+#if FORCE_CALENDAR_MODE
+  Serial.println("[MagTag] FORCE_CALENDAR_MODE=1. Drawing calendar view...");
+  drawMainCalendarView();
+#else
   OrientationMode orient = detectOrientation();
   int btn = checkPressedButton();
+  Serial.printf("[MagTag] Orientation=%d Button=%d. Drawing...\n", (int)orient, btn);
 
   if (orient == ORIENT_PORTRAIT && btn > 0) {
     drawVerticalForecastView();
@@ -647,10 +760,20 @@ void setup() {
   } else {
     drawMainCalendarView();
   }
+#endif
 
+#if DEBUG_NO_DEEP_SLEEP
+  Serial.println("[MagTag] DEBUG_NO_DEEP_SLEEP=1 — staying awake (deep sleep disabled).");
+  Serial.flush();
+#else
+  Serial.println("[MagTag] Done. Entering deep sleep.");
+  Serial.flush();
   enterDeepSleepUntilNextMinute();
+#endif
 }
 
 void loop() {
-  // Never reached; ESP32-S2 wakes into setup() from deep sleep.
+#if DEBUG_NO_DEEP_SLEEP
+  delay(1000);
+#endif
 }
