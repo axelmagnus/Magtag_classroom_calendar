@@ -46,7 +46,7 @@
 #define TEST_SECOND 0
 
 // Optional: override ONLY the calendar fetch date (leave "" for today).
-#define TEST_CALENDAR_DATE "2027-01-25"
+#define TEST_CALENDAR_DATE ""
 
 // =============================================================================
 // Hardware Pins (Adafruit MagTag — ESP32-S2)

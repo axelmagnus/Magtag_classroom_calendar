@@ -2,7 +2,7 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "MagTag: Compile, Upload & Monitor",
+      "label": "Arduino: Compile, Upload & Monitor",
       "type": "shell",
       "command": "zsh \"${workspaceFolder}/flash.sh\"",
       "group": {
