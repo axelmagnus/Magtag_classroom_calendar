@@ -28,20 +28,27 @@
 #define NTP_SERVER "pool.ntp.org"
 
 // Open-Meteo location (Malmö)
-#define CITY_NAME   "Malmo"
+#define CITY_NAME "Malmo"
 #define WEATHER_LAT 55.6050
 #define WEATHER_LON 13.0038
+
+// Hours shown in the forecast rows (local time, 0-23, all different).
+// The next upcoming ones are shown first; passed hours roll over to tomorrow.
+#define FORECAST_HOUR_1 9
+#define FORECAST_HOUR_2 13
+#define FORECAST_HOUR_3 17
 
 // =============================================================================
 // Test Date / Time Override (for bench testing without waiting for events)
 // =============================================================================
 // Set USE_TEST_DATETIME to 1 to force a fixed date/time (no NTP override).
-// Keep 0 to use today's real date & time from NTP (including UPD HH:MM).
-#define USE_TEST_DATETIME 0
-#define TEST_YEAR   2027
-#define TEST_MONTH  1
-#define TEST_DAY    25
-#define TEST_HOUR   8
+// Keep 0 to use today's real date & time from NTP.
+// UPD HH:MM always shows the real time of the last weather download.
+#define USE_TEST_DATETIME 1
+#define TEST_YEAR 2027
+#define TEST_MONTH 1
+#define TEST_DAY 25
+#define TEST_HOUR 8
 #define TEST_MINUTE 12
 #define TEST_SECOND 0
 
@@ -83,7 +90,7 @@
 #define RIGHT_PANEL_X LEFT_PANEL_W
 #define RIGHT_PANEL_W (SCREEN_W - LEFT_PANEL_W)
 
-// Set to 1 to temporarily simulate sunny (AM), rain (MID), snow (PM) icons & -22C
+// Set to 1 to temporarily simulate sunny, rain, snow icons (rows 1-3) & -22C
 #define SIMULATE_WEATHER_ICONS 0
 
 // Full grayscale refresh cadence (every N full WiFi updates) to clear ghosting

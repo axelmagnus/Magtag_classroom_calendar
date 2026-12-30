@@ -6,7 +6,7 @@ An **Adafruit MagTag** (ESP32-S2, 2.9" 296×128 4-level grayscale e-ink) classro
 
 * **Dead-reckoning clock:** Keeps time via the ESP32-S2 RTC across deep sleep and wakes once per minute (without WiFi). NTP is only re-synced on full WiFi updates (controlled by `FULL_UPDATE_INTERVAL_MINUTES` in `config.h`).
 * **Classroom calendar view (Landscape):** Ongoing event in the **largest font**, upcoming events below in a smaller font, and a compact clock in the header.
-* **Weather & battery panel (Right side):** Live outdoor temperature (**Open-Meteo**), indoor temperature (**SHT41**), **AM / MID / PM** forecast rows with 4-level grayscale icons, **battery voltage only** (no %), and the **last full update timestamp (`UPD HH:MM`)** so you can see at what voltage the MagTag drops out.
+* **Weather & battery panel (Right side):** Live outdoor temperature (**Open-Meteo**), indoor temperature (**SHT41**), forecast rows for the next upcoming **08 / 12 / 16** (passed hours roll over to tomorrow) with 4-level grayscale icons, **battery voltage only** (no %), and the **last full update timestamp (`UPD HH:MM`)** so you can see at what voltage the MagTag drops out.
 * **3-minute pre-end alarm:** Plays the opening beats of Beethoven's *Ode to Joy* on the MagTag's onboard piezo speaker (`melody.h`).
 * **Orientation & button modes (LIS3DH accelerometer):**
   * **Landscape:** Calendar + weather/battery panel.
