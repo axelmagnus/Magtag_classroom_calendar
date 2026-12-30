@@ -18,8 +18,14 @@
 // Filter calendar events to a specific room/location (leave "" to disable).
 #define FILTER_LOCATION "B413"
 
-// Seconds-to-wake tolerance for the 3-minute pre-end alarm.
+// Alarm (Ode to Joy + NeoPixels) this many minutes before an event starts and ends.
+#define ALARM_MINUTES_BEFORE_START 3
 #define ALARM_MINUTES_BEFORE_END 3
+
+// NeoPixel strength during the alarm (0 = off, 255 = max; very bright up close).
+#define ALARM_LED_BRIGHTNESS 255
+// Set to 1 if the lights climb the wrong way (low notes should be on the left).
+#define ALARM_LEDS_REVERSED 0
 
 // Timezone (POSIX TZ string — Central European Time with DST).
 #define TZ_INFO "CET-1CEST,M3.5.0,M10.5.0/3"
@@ -49,7 +55,7 @@
 #define TEST_MONTH 1
 #define TEST_DAY 25
 #define TEST_HOUR 8
-#define TEST_MINUTE 12
+#define TEST_MINUTE 7
 #define TEST_SECOND 0
 
 // Optional: override ONLY the calendar fetch date (leave "" for today).
@@ -74,6 +80,7 @@
 // Onboard NeoPixels (power pin LOW = enabled)
 #define NEOPIXEL_POWER_PIN 21
 #define NEOPIXEL_PIN 1
+#define NEOPIXEL_COUNT 4
 
 // Accelerometer (LIS3DH I2C)
 #define LIS3DH_I2C_ADDR 0x19

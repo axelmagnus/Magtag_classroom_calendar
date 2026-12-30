@@ -6,10 +6,10 @@
  *  - Dead-reckoning clock via ESP32-S2 RTC (NTP resync only on full WiFi fetch)
  *  - Partial refresh every minute for the clock (no WiFi) to save battery
  *  - Full grayscale refresh every FULL_UPDATE_INTERVAL_MINUTES
- *  - Ongoing event in largest font; upcoming events in smaller font
+ *  - Ongoing event (or the next one, between events) in largest font; the rest in smaller font
  *  - Outdoor temp (Open-Meteo), indoor temp/humidity (SHT41), next 08/12/16 forecast
  *  - Battery voltage only (no %) + last full update timestamp
- *  - "Ode to Joy" alarm 3 minutes before the ongoing event ends
+ *  - "Ode to Joy" + NeoPixel alarm 3 minutes before an event starts (blue) and ends (orange)
  *  - Buttons choose the view:
  *      * BTN_1 (D15): Calendar
  *      * BTN_2 (D14): Guardian World News (press again for more)
@@ -109,7 +109,7 @@ struct RtcState
   char sunset[6];
   int eventCount;
   CalendarEvent events[MAX_EVENTS];
-  int lastAlarmEventStart;
+  int32_t lastAlarmKey; // Day and minute of the last alarm, so none is played twice
   char guardianHeadlines[MAX_HEADLINES][MAX_HEADLINE_LEN];
   int guardianCount;
   char svtHeadlines[MAX_HEADLINES][MAX_HEADLINE_LEN];
@@ -682,6 +682,22 @@ void drawViewFrame(const char *title, int titleX = 8)
   display.drawLine(4, 17, w - 4, 17, EPD_DARK);
 }
 
+// Prints as much of the text as fits before the pixel column `right`
+void printFitted(const char *text, int right)
+{
+  String s = text;
+  int16_t bx, by;
+  uint16_t bw, bh;
+  while (s.length() > 0)
+  {
+    display.getTextBounds(s.c_str(), display.getCursorX(), display.getCursorY(), &bx, &by, &bw, &bh);
+    if (bx + (int)bw <= right)
+      break;
+    s.remove(s.length() - 1);
+  }
+  display.print(s);
+}
+
 void drawMainCalendarView()
 {
   display.setRotation(0); // Landscape 296x128 (buttons below the screen)
@@ -718,10 +734,22 @@ void drawMainCalendarView()
     }
   }
 
-  int y = 38;
-  if (ongoingIdx >= 0)
+  // Between events the next one takes the big row instead
+  int bigIdx = ongoingIdx;
+  if (bigIdx < 0)
   {
-    CalendarEvent &ev = rtcState.events[ongoingIdx];
+    for (int i = 0; i < rtcState.eventCount; i++)
+    {
+      if (rtcState.events[i].startMinOfDay > nowMin &&
+          (bigIdx < 0 || rtcState.events[i].startMinOfDay < rtcState.events[bigIdx].startMinOfDay))
+        bigIdx = i;
+    }
+  }
+
+  int y = 38;
+  if (bigIdx >= 0)
+  {
+    CalendarEvent &ev = rtcState.events[bigIdx];
     // 16pt times nearly fill the panel (up to 194 of 199px), so center them
     display.setFont(&SpecialElite_Regular16pt8b);
     display.setTextColor(EPD_BLACK);
@@ -738,10 +766,9 @@ void drawMainCalendarView()
     display.setFont(&SpecialElite_Regular6pt8b);
     display.setTextColor(EPD_DARK);
     display.setCursor(8, y);
-    char shortTitle[32];
-    strncpy(shortTitle, ev.title, 31);
-    shortTitle[31] = '\0';
-    display.print(shortTitle);
+    if (ongoingIdx < 0)
+      display.print("Next: ");
+    printFitted(ev.title, LEFT_PANEL_W - 7);
     y += 6;
     display.drawLine(6, y, LEFT_PANEL_W - 6, y, EPD_LIGHT);
     y += 12;
@@ -753,20 +780,17 @@ void drawMainCalendarView()
   int drawn = 0;
   for (int i = 0; i < rtcState.eventCount && y < SCREEN_H - 5 && drawn < 6; i++)
   {
-    if (i == ongoingIdx)
+    if (i == bigIdx)
       continue;
     if (rtcState.events[i].endMinOfDay <= nowMin)
       continue;
     display.setCursor(8, y);
     display.printf("%s-%s ", rtcState.events[i].startHHMM, rtcState.events[i].endHHMM);
-    char t[19];
-    strncpy(t, rtcState.events[i].title, 18);
-    t[18] = '\0';
-    display.print(t);
+    printFitted(rtcState.events[i].title, LEFT_PANEL_W - 7);
     y += 12;
     drawn++;
   }
-  if (drawn == 0 && ongoingIdx < 0)
+  if (drawn == 0 && bigIdx < 0)
   {
     display.setCursor(8, y + 6);
     display.print("No more events today");
@@ -822,7 +846,9 @@ void drawMainCalendarView()
   display.printf("BAT %.2fV", rtcState.batteryVoltage);
   display.setCursor(rx, 122);
   display.setTextColor(EPD_DARK);
-  display.printf("Update:%s", rtcState.lastUpdateHHMM);
+  display.print("Update:");
+  display.setCursor(display.getCursorX() + 2, 122); // Small gap; a whole space won't fit
+  display.print(rtcState.lastUpdateHHMM);
   display.setFont(nullptr);
 
   display.display();
@@ -1125,7 +1151,7 @@ void selectView(int button)
 }
 
 // =============================================================================
-// Alarm Check (3 minutes before ongoing event ends)
+// Alarm Check (a few minutes before an event starts or ends)
 // =============================================================================
 void checkAlarm()
 {
@@ -1133,16 +1159,36 @@ void checkAlarm()
   if (!getLocalTime(&ti, 50))
     return;
   int nowMin = ti.tm_hour * 60 + ti.tm_min;
+  int32_t dayKey = (ti.tm_year * 366 + ti.tm_yday) * 1440;
+
+  // Up to one minute late is fine: a WiFi update can make us miss the exact minute
+  auto isDue = [&](int alarmMin)
+  {
+    return nowMin >= alarmMin && nowMin <= alarmMin + 1 && dayKey + alarmMin > rtcState.lastAlarmKey;
+  };
+
+  bool due = false, ending = false;
+  int32_t key = 0;
   for (int i = 0; i < rtcState.eventCount; i++)
   {
-    int alarmMin = rtcState.events[i].endMinOfDay - ALARM_MINUTES_BEFORE_END;
-    if (nowMin == alarmMin && rtcState.lastAlarmEventStart != rtcState.events[i].startMinOfDay)
+    int startAlarm = rtcState.events[i].startMinOfDay - ALARM_MINUTES_BEFORE_START;
+    int endAlarm = rtcState.events[i].endMinOfDay - ALARM_MINUTES_BEFORE_END;
+    if (isDue(startAlarm))
     {
-      rtcState.lastAlarmEventStart = rtcState.events[i].startMinOfDay;
-      playOdeToJoy();
-      break;
+      due = true;
+      key = max(key, dayKey + startAlarm);
+    }
+    if (isDue(endAlarm))
+    {
+      due = ending = true; // One event ends as the next starts: a single "ending" alarm
+      key = max(key, dayKey + endAlarm);
     }
   }
+  if (!due)
+    return;
+  rtcState.lastAlarmKey = key;
+  Serial.printf("[MagTag] Alarm: event %s soon\n", ending ? "ends" : "starts");
+  playAlarm(ending);
 }
 
 void writeAccelRegister(uint8_t reg, uint8_t value)
@@ -1290,6 +1336,7 @@ void setup()
   bool needFullUpdate = !rtcState.valid ||
                         (nowEpoch - rtcState.lastFullUpdateEpoch) >= (FULL_UPDATE_INTERVAL_MINUTES * 60);
 
+  checkAlarm(); // Before the slow WiFi update, so the alarm is on time
   if (needFullUpdate)
   {
     performFullUpdate();
@@ -1299,7 +1346,7 @@ void setup()
     Serial.println("[MagTag] Skipping WiFi (dead-reckoning wake)");
   }
 
-  checkAlarm();
+  checkAlarm(); // Again: the update takes a while and may have brought new events
 
   bool tiltWakeArmed = true;
 #if FORCE_CALENDAR_MODE
