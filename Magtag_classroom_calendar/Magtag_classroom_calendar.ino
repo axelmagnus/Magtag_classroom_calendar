@@ -3,7 +3,7 @@
  * Adapted from 4.2_Eink_calendar for Adafruit MagTag (ESP32-S2, 2.9" 296x128 4-level grayscale)
  *
  * Features:
- *  - Dead-reckoning clock via ESP32-S2 RTC (NTP resync only on full WiFi fetch)
+ *  - Free-running clock on the ESP32-S2 RTC (NTP resync only on full WiFi fetch)
  *  - Partial refresh every minute for the clock (no WiFi) to save battery
  *  - Full grayscale refresh every FULL_UPDATE_INTERVAL_MINUTES
  *  - Ongoing event (or the next one, between events) in largest font; the rest in smaller font
@@ -12,8 +12,8 @@
  *  - "Ode to Joy" + NeoPixel alarm 3 minutes before an event starts (blue) and ends (orange)
  *  - Buttons choose the view:
  *      * BTN_1 (D15): Calendar
- *      * BTN_2 (D14): Guardian World News (press again for more)
- *      * BTN_3 (D12): SVT Text news (press again for more)
+ *      * BTN_2 (D14): News: SVT Text and The Guardian take turns, press again for more
+ *      * BTN_3 (D12): Battery and temperature graphs from Adafruit IO (press again for a longer time)
  *      * BTN_4 (D11): 5-day forecast
  *  - Turned on either side (LIS3DH): 5-day forecast in portrait
  */
@@ -41,6 +41,17 @@
 #else
 #include "secrets.h.example"
 #warning "Using secrets.h.example — copy to secrets.h with your real credentials."
+#endif
+
+// Older secrets.h files have no Adafruit IO account
+#ifndef IO_KEY
+#define IO_USERNAME "xxx"
+#define IO_KEY "xxx"
+#endif
+
+// Without a Guardian API key the RSS feed is used instead
+#ifndef GUARDIAN_API_KEY
+#define GUARDIAN_API_KEY "xxx"
 #endif
 
 // Custom 8-bit Latin-1 Special Elite GFX fonts
@@ -93,6 +104,39 @@ struct HourForecast
   int wmoCode;
 };
 
+const int GRAPH_SPANS[] = GRAPH_SPANS_HOURS;
+const int GRAPH_SPAN_COUNT = sizeof(GRAPH_SPANS) / sizeof(GRAPH_SPANS[0]);
+#define GRAPH_POINTS 240 // One per pixel column
+#define GRAPH_NO_DATA INT16_MIN
+
+// GraphData.status: 200 = OK, other positive numbers are HTTP errors
+#define GRAPH_NOT_CONFIGURED -100
+#define GRAPH_NO_WIFI -101
+#define GRAPH_BAD_REPLY -102
+
+struct GraphData
+{
+  int spanHours; // Time span downloaded, 0 = none
+  int status;
+  int64_t endEpoch;                  // Right edge, from Adafruit IO, so it is real time even with a test date
+  int maxGapMin;                     // Longer gaps between readings are not joined by a line
+  int16_t battery[GRAPH_POINTS];     // mV
+  int16_t temperature[GRAPH_POINTS]; // 1/100 degrees C
+};
+
+// One entry of GUARDIAN_SEARCHES in config.h
+struct GuardianSearch
+{
+  int count;
+  const char *query;
+};
+
+struct GuardianItem
+{
+  String published; // "2026-12-31T06:00:44Z", so sorting the text sorts by time
+  String title;
+};
+
 struct RtcState
 {
   bool valid;
@@ -115,8 +159,11 @@ struct RtcState
   char svtHeadlines[MAX_HEADLINES][MAX_HEADLINE_LEN];
   int svtCount;
   uint8_t view;      // ViewId picked with the buttons
-  int newsStart;     // First headline on the current news page
-  int nextNewsStart; // First headline on the page after that
+  bool newsGuardian; // News source on screen: SVT Text or The Guardian
+  int newsStart[2];  // First headline of the current page: [0] SVT Text, [1] The Guardian
+  int nextNewsStart; // First headline of the next page from the source on screen
+  int graphSpan;     // Index in GRAPH_SPANS
+  GraphData graph;
 };
 
 RTC_DATA_ATTR RtcState rtcState;
@@ -127,8 +174,8 @@ RTC_DATA_ATTR int shownRotation = 0;
 enum ViewId : uint8_t
 {
   VIEW_CALENDAR = 0, // BTN_1 (also the default after power-on)
-  VIEW_GUARDIAN = 1, // BTN_2
-  VIEW_SVT = 2,      // BTN_3
+  VIEW_NEWS = 1,     // BTN_2
+  VIEW_GRAPHS = 2,   // BTN_3
   VIEW_FORECAST = 3  // BTN_4
 };
 
@@ -286,21 +333,75 @@ int takePressedButton()
   return btn;
 }
 
+bool indoorSensorOk = false; // Did the last reading work?
+
+String i2cDevices;           // Addresses that answered when the sensor did not
+
+// Frees the I2C bus if a device got stuck halfway through a transfer
+void recoverI2C()
+{
+  Wire.end();
+  pinMode(SDA, INPUT_PULLUP);
+  pinMode(SCL, OUTPUT_OPEN_DRAIN);
+  for (int i = 0; i < 9; i++)
+  {
+    digitalWrite(SCL, LOW);
+    delayMicroseconds(10);
+    digitalWrite(SCL, HIGH);
+    delayMicroseconds(10);
+  }
+  Wire.begin();
+}
+
+bool readSht41(sensors_event_t &humidity, sensors_event_t &temp)
+{
+  // Only until it works once: the library crashes if begin() fails after a success
+  static bool started = false;
+  if (!started)
+    started = sht4.begin(&Wire);
+  if (!started)
+    return false;
+  sht4.setPrecision(SHT4X_HIGH_PRECISION);
+  return sht4.getEvent(&humidity, &temp);
+}
+
 void readIndoorSensor()
 {
-  if (!sht4.begin(&Wire))
-  {
-    Serial.println("[MagTag] SHT41 not found on I2C");
-    return;
-  }
-  sht4.setPrecision(SHT4X_HIGH_PRECISION);
   sensors_event_t humidity, temp;
-  if (sht4.getEvent(&humidity, &temp))
+  indoorSensorOk = false;
+  for (int attempt = 1; attempt <= 3 && !indoorSensorOk; attempt++)
+  {
+    if (attempt > 1)
+    {
+      recoverI2C();
+      delay(20);
+    }
+    indoorSensorOk = readSht41(humidity, temp);
+  }
+  if (indoorSensorOk)
   {
     rtcState.indoorTempC = temp.temperature;
     rtcState.indoorRH = humidity.relative_humidity;
     Serial.printf("[MagTag] Indoor SHT41: %.1fC  %.0f%% RH\n", rtcState.indoorTempC, rtcState.indoorRH);
+    return;
   }
+  i2cDevices = "";
+  for (int address = 0x08; address < 0x78; address++)
+  {
+    Wire.beginTransmission(address);
+    if (Wire.endTransmission() == 0)
+      i2cDevices += String(" 0x") + String(address, HEX);
+  }
+  if (i2cDevices.length() == 0)
+    i2cDevices = " none";
+  Serial.printf("[MagTag] SHT41 (0x44) not working. I2C devices found:%s\n", i2cDevices.c_str());
+}
+
+// "21.3°C", or dashes when the sensor can't be read
+String indoorTempText()
+{
+  return (indoorSensorOk ? String(rtcState.indoorTempC, 1) : String("--")) + "\xB0"
+                                                                              "C";
 }
 
 bool connectWiFi(uint32_t timeoutMs = 15000)
@@ -535,44 +636,125 @@ void fetchCalendar()
   http.end();
 }
 
-void fetchGuardianHeadlines()
+void addGuardianHeadline(String t)
+{
+  t.trim();
+  t = utf8ToLatin1(t);
+  char *dst = rtcState.guardianHeadlines[rtcState.guardianCount++];
+  strncpy(dst, t.c_str(), MAX_HEADLINE_LEN - 1);
+  dst[MAX_HEADLINE_LEN - 1] = '\0';
+  Serial.printf("[MagTag]   G%d: %s\n", rtcState.guardianCount, dst);
+}
+
+// Adds the newest headlines of one search to `items`, newest first.
+void fetchGuardianSearch(const GuardianSearch &search, GuardianItem *items, int &count)
 {
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
-  const char *url = "https://www.theguardian.com/world/rss";
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  String url = "https://content.guardianapis.com/search?order-by=newest&page-size=" + String(search.count);
+  url += "&";
+  url += search.query;
+  url.replace("|", "%7C");
+  url += "&api-key=" GUARDIAN_API_KEY; // Don't print the URL: it holds the key
   if (!http.begin(client, url))
     return;
-  if (http.GET() == 200)
+  int code = http.GET();
+  Serial.printf("[MagTag] Guardian API HTTP %d (%s)\n", code, search.query);
+  if (code == 200)
+  {
+    String body = http.getString();
+    JsonDocument filter;
+    filter["response"]["results"][0]["webTitle"] = true;
+    filter["response"]["results"][0]["webPublicationDate"] = true;
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, body, DeserializationOption::Filter(filter));
+    if (err)
+      Serial.printf("[MagTag] Guardian JSON err: %s\n", err.c_str());
+    for (JsonObject r : doc["response"]["results"].as<JsonArray>())
+    {
+      String title = r["webTitle"] | "";
+      String published = r["webPublicationDate"] | "";
+      bool skip = title.length() == 0 || count >= MAX_HEADLINES;
+      for (int i = 0; i < count && !skip; i++)
+        skip = items[i].title == title; // Found by an earlier search too
+      if (skip)
+        continue;
+      int pos = count++;
+      for (; pos > 0 && items[pos - 1].published < published; pos--)
+        items[pos] = items[pos - 1];
+      items[pos].published = published;
+      items[pos].title = title;
+    }
+  }
+  http.end();
+}
+
+// The Guardian Open Platform API: GUARDIAN_SEARCHES mixed, newest first.
+// Returns false (and keeps the old headlines) if there is no key or no answer.
+bool fetchGuardianApi()
+{
+  if (strlen(GUARDIAN_API_KEY) == 0 || strcmp(GUARDIAN_API_KEY, "xxx") == 0)
+  {
+    Serial.println("[MagTag] No GUARDIAN_API_KEY in secrets.h");
+    return false;
+  }
+  static const GuardianSearch searches[] = {GUARDIAN_SEARCHES};
+  GuardianItem items[MAX_HEADLINES];
+  int count = 0;
+  for (const GuardianSearch &search : searches)
+    fetchGuardianSearch(search, items, count);
+  if (count == 0)
+    return false;
+  rtcState.guardianCount = 0;
+  for (int i = 0; i < count; i++)
+    addGuardianHeadline(items[i].title);
+  return true;
+}
+
+// Fallback without a key: the RSS feed with news reports from all sections
+void fetchGuardianRss()
+{
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  if (!http.begin(client, "https://www.theguardian.com/tone/news/rss"))
+    return;
+  int code = http.GET();
+  Serial.printf("[MagTag] Guardian RSS HTTP %d\n", code);
+  if (code == 200)
   {
     String xml = http.getString();
-    rtcState.guardianCount = 0;
-    int pos = 0;
-    while (rtcState.guardianCount < MAX_HEADLINES)
+    int pos = xml.indexOf("<item>");
+    if (pos >= 0)
+      rtcState.guardianCount = 0;
+    while (pos >= 0 && rtcState.guardianCount < MAX_HEADLINES)
     {
-      int itemStart = xml.indexOf("<item>", pos);
-      if (itemStart < 0)
+      int titleStart = xml.indexOf("<title>", pos);
+      if (titleStart < 0)
         break;
-      int titleStart = xml.indexOf("<title>", itemStart);
       int titleEnd = xml.indexOf("</title>", titleStart);
-      if (titleStart < 0 || titleEnd < 0)
+      if (titleEnd < 0)
         break;
       String t = xml.substring(titleStart + 7, titleEnd);
       t.replace("<![CDATA[", "");
       t.replace("]]>", "");
-      t.replace("&amp;", "&");
       t.replace("&apos;", "'");
       t.replace("&#x27;", "'");
       t.replace("&quot;", "\"");
-      t.trim();
-      t = utf8ToLatin1(t);
-      strncpy(rtcState.guardianHeadlines[rtcState.guardianCount++], t.c_str(), MAX_HEADLINE_LEN - 1);
-      Serial.printf("[MagTag]   G%d: %s\n", rtcState.guardianCount, t.c_str());
-      pos = titleEnd + 8;
+      t.replace("&amp;", "&");
+      addGuardianHeadline(t);
+      pos = xml.indexOf("<item>", titleEnd);
     }
   }
   http.end();
+}
+
+void fetchGuardianHeadlines()
+{
+  if (!fetchGuardianApi())
+    fetchGuardianRss();
 }
 
 String stripHtmlTags(const String &in)
@@ -656,6 +838,184 @@ void fetchTextTvHeadlines()
     }
   }
   http.end();
+}
+
+// =============================================================================
+// Adafruit IO: battery and temperature log
+// =============================================================================
+bool aioConfigured()
+{
+  return strlen(IO_KEY) > 0 && strcmp(IO_KEY, "xxx") != 0;
+}
+
+// path is what comes after the username. Returns the HTTP code (negative = no connection).
+int aioRequest(WiFiClientSecure &client, const char *method, const String &path,
+               const String &payload, String *response = nullptr)
+{
+  HTTPClient http;
+  if (!http.begin(client, String("https://io.adafruit.com/api/v2/") + IO_USERNAME + path))
+    return -1;
+  http.addHeader("X-AIO-Key", IO_KEY);
+  http.addHeader("Content-Type", "application/json");
+  int code = http.sendRequest(method, payload);
+  if (code == 200 && response)
+    *response = http.getString();
+  else if (code > 0 && code != 200)
+    Serial.printf("[MagTag] Adafruit IO says: %.200s\n", http.getString().c_str());
+  http.end();
+  return code;
+}
+
+// What was sent in this update, printed again at the end: the first lines after an
+// upload are lost because the serial monitor needs a while to connect
+String aioReport;
+
+void aioSend(WiFiClientSecure &client, const char *feed, float value, int decimals)
+{
+  String path = String("/feeds/") + feed + "/data";
+  String payload = String("{\"value\":\"") + String(value, decimals) + "\"}";
+  int code = aioRequest(client, "POST", path, payload);
+  if (code == 404) // No such feed yet: create it and try again
+  {
+    // "group.feed" is created as "feed" inside the group
+    String name = feed, createPath = "/feeds";
+    int dot = name.indexOf('.');
+    if (dot > 0)
+    {
+      createPath += "?group_key=" + name.substring(0, dot);
+      name = name.substring(dot + 1);
+    }
+    code = aioRequest(client, "POST", createPath, "{\"feed\":{\"name\":\"" + name + "\"}}");
+    Serial.printf("[MagTag] Adafruit IO: create feed %s -> HTTP %d\n", feed, code);
+    code = aioRequest(client, "POST", path, payload);
+  }
+  const char *result = code == 200                  ? "OK"
+                       : code == 401 || code == 403 ? "FAILED: wrong IO_USERNAME or IO_KEY in secrets.h"
+                       : code < 0                   ? "FAILED: no connection"
+                                                    : "FAILED";
+  String line = String("[MagTag] Sent to AIO: ") + feed + " = " + String(value, decimals) +
+                " -> " + result + " (HTTP " + code + ")\n";
+  Serial.print(line);
+  aioReport += line;
+}
+
+// WiFi must be connected
+void sendToAdafruitIO()
+{
+  aioReport = "";
+  if (!aioConfigured())
+  {
+    aioReport = "[MagTag] Not sent to AIO: IO_USERNAME / IO_KEY not set in secrets.h\n";
+    return;
+  }
+  WiFiClientSecure client;
+  client.setInsecure();
+  aioSend(client, AIO_FEED_BATTERY, rtcState.batteryVoltage, 3);
+  if (indoorSensorOk)
+  {
+    aioSend(client, AIO_FEED_TEMPERATURE, rtcState.indoorTempC, 2);
+    aioSend(client, AIO_FEED_HUMIDITY, rtcState.indoorRH, 1);
+  }
+  else
+  {
+    aioReport += "[MagTag] Not sent to AIO: temperature and humidity (SHT41 at 0x44 not working, I2C devices found:" +
+                 i2cDevices + ")\n";
+  }
+}
+
+// "2026-12-30T20:59:44Z" -> seconds since 1970 (UTC), 0 if unreadable
+int64_t parseIsoUtc(const char *iso)
+{
+  int y, mo, d, h, mi, s;
+  if (!iso || sscanf(iso, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &s) != 6)
+    return 0;
+  // Days since 1970 (the year is counted from March, so leap days come last)
+  if (mo <= 2)
+  {
+    y--;
+    mo += 12;
+  }
+  int64_t days = 365LL * y + y / 4 - y / 100 + y / 400 + (153 * (mo - 3) + 2) / 5 + d - 1 - 719468;
+  return days * 86400 + h * 3600 + mi * 60 + s;
+}
+
+// Averages an Adafruit IO chart response into one value per pixel column
+// (value * scale, or GRAPH_NO_DATA). Also sets the graph's end time and gap limit.
+bool parseGraphSeries(const char *json, int hours, float scale, int16_t *out)
+{
+  JsonDocument doc;
+  if (deserializeJson(doc, json))
+    return false;
+  int64_t end = parseIsoUtc(doc["parameters"]["end_time"]);
+  if (end == 0)
+    return false;
+  rtcState.graph.endEpoch = end;
+  // Draw a line between readings at most this far apart, so real gaps show
+  int spacing = max(FULL_UPDATE_INTERVAL_MINUTES, doc["parameters"]["resolution"] | 0);
+  rtcState.graph.maxGapMin = 3 * spacing;
+
+  static float sum[GRAPH_POINTS];
+  static uint16_t count[GRAPH_POINTS];
+  memset(sum, 0, sizeof(sum));
+  memset(count, 0, sizeof(count));
+  int64_t span = hours * 3600LL;
+  for (JsonArray point : doc["data"].as<JsonArray>())
+  {
+    const char *value = point[1]; // Values are sent as text
+    int64_t t = parseIsoUtc(point[0]);
+    int64_t i = (t - (end - span)) * GRAPH_POINTS / span;
+    if (!value || t < end - span || i >= GRAPH_POINTS)
+      continue;
+    sum[i] += atof(value);
+    count[i]++;
+  }
+  for (int i = 0; i < GRAPH_POINTS; i++)
+    if (count[i] > 0)
+      out[i] = (int16_t)constrain(lroundf(sum[i] / count[i] * scale), -32767L, 32767L);
+  return true;
+}
+
+// Downloads both graphs for the chosen time span
+void fetchGraphs(bool connected)
+{
+  GraphData &g = rtcState.graph;
+  g.spanHours = GRAPH_SPANS[rtcState.graphSpan]; // Also set on failure, so we don't retry every minute
+  g.status = 200;
+  for (int i = 0; i < GRAPH_POINTS; i++)
+    g.battery[i] = g.temperature[i] = GRAPH_NO_DATA;
+  if (!aioConfigured())
+  {
+    g.status = GRAPH_NOT_CONFIGURED;
+    return;
+  }
+  if (!connected)
+  {
+    g.status = GRAPH_NO_WIFI;
+    return;
+  }
+  WiFiClientSecure client;
+  client.setInsecure();
+  for (bool battery : {true, false})
+  {
+    const char *feed = battery ? AIO_FEED_BATTERY : AIO_FEED_TEMPERATURE;
+    String body;
+    int code = aioRequest(client, "GET", String("/feeds/") + feed + "/data/chart?hours=" + String(g.spanHours), "", &body);
+    if (code == 200 && !parseGraphSeries(body.c_str(), g.spanHours, battery ? 1000 : 100, battery ? g.battery : g.temperature))
+      code = GRAPH_BAD_REPLY;
+    Serial.printf("[MagTag] Adafruit IO: %s, %d h -> %d (%d bytes)\n", feed, g.spanHours, code, body.length());
+    if (code != 200 && code != 404) // 404 = nothing has been sent yet
+      g.status = code;
+  }
+}
+
+// Connects WiFi only if the chosen graph has not been downloaded since the last full update
+void ensureGraphs()
+{
+  if (rtcState.graph.spanHours == GRAPH_SPANS[rtcState.graphSpan])
+    return;
+  fetchGraphs(aioConfigured() && connectWiFi());
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
 }
 
 // =============================================================================
@@ -810,9 +1170,7 @@ void drawMainCalendarView()
   display.setCursor(rx, 25);
   display.print("IN");
   display.setCursor(tempX, 25);
-  display.printf("%.1f\xB0"
-                 "C",
-                 rtcState.indoorTempC);
+  display.print(indoorTempText());
   display.drawLine(RIGHT_PANEL_X + 4, 29, SCREEN_W - 4, 29, EPD_DARK);
 
   // Next upcoming FORECAST_HOUR_1..3 rows with grayscale weather icons
@@ -843,7 +1201,7 @@ void drawMainCalendarView()
   display.drawLine(RIGHT_PANEL_X + 4, 100, SCREEN_W - 4, 100, EPD_DARK);
   display.setCursor(rx, 111);
   display.setTextColor(EPD_BLACK);
-  display.printf("BAT %.2fV", rtcState.batteryVoltage);
+  display.printf("BAT %.2f V", rtcState.batteryVoltage);
   display.setCursor(rx, 122);
   display.setTextColor(EPD_DARK);
   display.print("Update:");
@@ -1082,7 +1440,7 @@ int drawNewsView(bool isGuardian, int start)
     display.setFont(nullptr);
     drawGuardianLogo(display, 7, 4, EPD_BLACK, EPD_WHITE);
   }
-  drawViewFrame(isGuardian ? "THE GUARDIAN - WORLD" : "SVT TEXT - NYHETER", isGuardian ? 23 : 8);
+  drawViewFrame(isGuardian ? "THE GUARDIAN" : "SVT TEXT - NYHETER", isGuardian ? 23 : 8);
 
   int count = isGuardian ? rtcState.guardianCount : rtcState.svtCount;
   if (start >= count)
@@ -1116,6 +1474,200 @@ int drawNewsView(bool isGuardian, int start)
   return i < count ? i : 0;
 }
 
+// Picks round numbers for a value axis with at most 3 steps (4 labels)
+void niceAxis(float &lo, float &hi, float minRange, float &step)
+{
+  if (hi - lo < minRange)
+  {
+    float mid = (lo + hi) / 2;
+    lo = mid - minRange / 2;
+    hi = mid + minRange / 2;
+  }
+  const float mantissas[] = {1, 2, 5};
+  for (float decade = 0.01f; decade < 1e5f; decade *= 10)
+  {
+    for (float m : mantissas)
+    {
+      step = m * decade;
+      float a = floorf(lo / step + 0.001f), b = ceilf(hi / step - 0.001f);
+      if (b - a <= 3)
+      {
+        lo = a * step;
+        hi = b * step;
+        return;
+      }
+    }
+  }
+}
+
+// Vertical grid lines at round local times; labels only when labelY > 0
+void drawTimeGrid(int x0, int top, int bottom, int labelY)
+{
+  const GraphData &g = rtcState.graph;
+  const int hourSteps[] = {1, 2, 3, 6, 12, 24, 48, 72, 120, 168, 240, 336, 720};
+  int labelStep = 720, gridStep;
+  for (int s : hourSteps)
+  {
+    if (s * GRAPH_POINTS / g.spanHours >= 34) // Room for a label
+    {
+      labelStep = s;
+      break;
+    }
+  }
+  gridStep = labelStep;
+  for (int s : hourSteps)
+  {
+    if (labelStep % s == 0 && s * GRAPH_POINTS / g.spanHours >= 20)
+    {
+      gridStep = s;
+      break;
+    }
+  }
+
+  time_t end = (time_t)g.endEpoch;
+  struct tm endTm;
+  localtime_r(&end, &endTm);
+  const char *dayNames[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  int dayStep = max(1, gridStep / 24);
+  for (int day = 0; day <= g.spanHours / 24 + 1; day += dayStep)
+  {
+    for (int hour = 0; hour < 24; hour += min(gridStep, 24))
+    {
+      // mktime() handles month ends and daylight saving time
+      struct tm t = {};
+      t.tm_year = endTm.tm_year;
+      t.tm_mon = endTm.tm_mon;
+      t.tm_mday = endTm.tm_mday - day;
+      t.tm_hour = hour;
+      t.tm_isdst = -1;
+      int64_t age = g.endEpoch - (int64_t)mktime(&t);
+      int64_t span = g.spanHours * 3600LL;
+      if (age < 0 || age > span)
+        continue;
+      int x = x0 + GRAPH_POINTS - 1 - (int)(age * (GRAPH_POINTS - 1) / span);
+      display.drawFastVLine(x, top, bottom - top, EPD_LIGHT);
+      if (labelY <= 0 || (labelStep < 24 ? hour % labelStep : day % (labelStep / 24)) != 0)
+        continue;
+      char label[8];
+      if (hour != 0)
+        snprintf(label, sizeof(label), "%02d:00", hour);
+      else if (g.spanHours <= 8 * 24)
+        strlcpy(label, dayNames[t.tm_wday], sizeof(label));
+      else
+        snprintf(label, sizeof(label), "%d/%d", t.tm_mday, t.tm_mon + 1);
+      display.drawFastVLine(x, bottom, 3, EPD_DARK);
+      int16_t bx, by;
+      uint16_t bw, bh;
+      display.getTextBounds(label, 0, 0, &bx, &by, &bw, &bh);
+      int lx = constrain(x - (int)bw / 2, x0 - 6, SCREEN_W - 6 - (int)bw);
+      display.setCursor(lx - bx, labelY);
+      display.print(label);
+    }
+  }
+}
+
+void drawGraph(const int16_t *points, float scale, float minRange, int top, int bottom, int labelY)
+{
+  const int x0 = 40; // Left axis; the plot is GRAPH_POINTS pixels wide
+  float lo = 1e9f, hi = -1e9f, step = 1;
+  for (int i = 0; i < GRAPH_POINTS; i++)
+  {
+    if (points[i] == GRAPH_NO_DATA)
+      continue;
+    lo = min(lo, points[i] / scale);
+    hi = max(hi, points[i] / scale);
+  }
+  bool empty = lo > hi;
+
+  display.setTextColor(EPD_BLACK);
+  if (!empty)
+    drawTimeGrid(x0, top, bottom, labelY);
+  if (!empty)
+  {
+    niceAxis(lo, hi, minRange, step);
+    int steps = lroundf((hi - lo) / step);
+    int decimals = step < 0.095f ? 2 : step < 0.95f ? 1
+                                                    : 0;
+    for (int i = 0; i <= steps; i++)
+    {
+      int y = bottom - i * (bottom - top) / steps;
+      display.drawFastHLine(x0, y, GRAPH_POINTS, EPD_LIGHT);
+      display.drawFastHLine(x0 - 3, y, 3, EPD_DARK);
+      char label[10];
+      float v = lo + i * step;
+      snprintf(label, sizeof(label), "%.*f", decimals, fabsf(v) < step / 10 ? 0.0f : v);
+      int16_t bx, by;
+      uint16_t bw, bh;
+      display.getTextBounds(label, 0, 0, &bx, &by, &bw, &bh);
+      display.setCursor(x0 - 5 - (int)bw - bx, y + 3);
+      display.print(label);
+    }
+  }
+  display.drawFastVLine(x0, top, bottom - top, EPD_DARK);
+  display.drawFastHLine(x0, bottom, GRAPH_POINTS, EPD_DARK);
+  if (empty)
+  {
+    display.setCursor(x0 + 8, (top + bottom) / 2 + 3);
+    display.print("No data yet");
+    return;
+  }
+
+  int maxGap = max(2, rtcState.graph.maxGapMin * GRAPH_POINTS / (rtcState.graph.spanHours * 60) + 1);
+  int lastI = -1, lastY = 0;
+  for (int i = 0; i < GRAPH_POINTS; i++)
+  {
+    if (points[i] == GRAPH_NO_DATA)
+      continue;
+    int y = bottom - lroundf((points[i] / scale - lo) / (hi - lo) * (bottom - top));
+    bool joined = lastI >= 0 && i - lastI <= maxGap;
+    // Two pixels thick, to stand out from the grid
+    display.drawLine(x0 + (joined ? lastI : i), joined ? lastY : y, x0 + i, y, EPD_BLACK);
+    display.drawLine(x0 + (joined ? lastI : i), (joined ? lastY : y) - 1, x0 + i, y - 1, EPD_BLACK);
+    lastI = i;
+    lastY = y;
+  }
+}
+
+// Battery voltage above indoor temperature, from Adafruit IO, on a shared time axis
+void drawGraphsView()
+{
+  const GraphData &g = rtcState.graph;
+  display.setRotation(0);
+  display.clearBuffer();
+  // Top row: current values, time span, clock
+  char text[48];
+  snprintf(text, sizeof(text), "Battery %.2fV  Indoor %s", rtcState.batteryVoltage, indoorTempText().c_str());
+  drawViewFrame(text);
+  int hours = GRAPH_SPANS[rtcState.graphSpan];
+  display.setCursor(196, 13);
+  if (hours > 72 && hours % 24 == 0)
+    display.printf("%d days", hours / 24);
+  else
+    display.printf("%d hours", hours);
+
+  if (g.status != 200)
+  {
+    display.setCursor(8, 34);
+    if (g.status == GRAPH_NOT_CONFIGURED)
+      display.print("Set IO_USERNAME and IO_KEY in secrets.h");
+    else if (g.status == GRAPH_NO_WIFI)
+      display.print("No WiFi");
+    else if (g.status == 401 || g.status == 403)
+      display.print("Adafruit IO: wrong username or key");
+    else
+      display.printf("Adafruit IO error %d", g.status);
+  }
+  else
+  {
+    drawGraph(g.battery, 1000, 0.1f, 24, 58, 0);
+    display.setCursor(42, 71); // Clear of the axis labels
+    display.print("Indoor temperature");
+    drawGraph(g.temperature, 100, 2.0f, 76, 109, 121);
+  }
+  display.setFont(nullptr);
+  display.display();
+}
+
 // Draws the view picked with the buttons, or the portrait forecast when the
 // MagTag is standing on its side (rotation 1 or 3).
 void drawCurrentView(int rotation)
@@ -1127,9 +1679,12 @@ void drawCurrentView(int rotation)
   }
   switch (rtcState.view)
   {
-  case VIEW_GUARDIAN:
-  case VIEW_SVT:
-    rtcState.nextNewsStart = drawNewsView(rtcState.view == VIEW_GUARDIAN, rtcState.newsStart);
+  case VIEW_NEWS:
+    rtcState.nextNewsStart = drawNewsView(rtcState.newsGuardian, rtcState.newsStart[rtcState.newsGuardian]);
+    break;
+  case VIEW_GRAPHS:
+    ensureGraphs();
+    drawGraphsView();
     break;
   case VIEW_FORECAST:
     drawForecastView(0);
@@ -1140,14 +1695,32 @@ void drawCurrentView(int rotation)
   }
 }
 
-// Switches view; pressing the same news button again shows the next page.
+// Switches view. Pressing the same button again:
+//  - News: the other source, so SVT page 1, Guardian page 1, SVT page 2, ...
+//  - Graphs: the next time span
 void selectView(int button)
 {
   uint8_t view = button - 1;
-  rtcState.newsStart = (view == rtcState.view) ? rtcState.nextNewsStart : 0;
-  rtcState.nextNewsStart = 0;
+  bool again = view == rtcState.view;
+  if (view == VIEW_NEWS)
+  {
+    if (again)
+    {
+      rtcState.newsStart[rtcState.newsGuardian] = rtcState.nextNewsStart;
+      rtcState.newsGuardian = !rtcState.newsGuardian;
+    }
+    else
+    {
+      rtcState.newsStart[0] = rtcState.newsStart[1] = 0;
+      rtcState.newsGuardian = false;
+    }
+  }
+  else if (view == VIEW_GRAPHS)
+  {
+    rtcState.graphSpan = again ? (rtcState.graphSpan + 1) % GRAPH_SPAN_COUNT : 0;
+  }
   rtcState.view = view;
-  Serial.printf("[MagTag] Button %d -> view %d (headline %d)\n", button, view, rtcState.newsStart);
+  Serial.printf("[MagTag] Button %d -> view %d\n", button, view);
 }
 
 // =============================================================================
@@ -1260,7 +1833,7 @@ void enterDeepSleepUntilNextMinute(bool tiltWakeArmed)
   esp_deep_sleep_start();
 }
 
-// millis() of the last successful full update (used while staying awake in debug mode)
+// millis() at the last successful full update (used while staying awake in debug mode)
 uint32_t lastFullUpdateMs = 0;
 
 // Connects WiFi, then refreshes time, weather, calendar and news.
@@ -1271,20 +1844,26 @@ void performFullUpdate()
   {
     Serial.println("[MagTag] WiFi connected. Syncing NTP & fetching data...");
     syncNtpTime();
+    // Count from the start of the update, so the next one isn't pushed a minute later
+    time(&rtcState.lastFullUpdateEpoch);
+    lastFullUpdateMs = millis();
+    sendToAdafruitIO();
     fetchWeather();
     Serial.println("[MagTag] Weather done");
     fetchCalendar();
     Serial.printf("[MagTag] Calendar done (%d events)\n", rtcState.eventCount);
-    rtcState.newsStart = 0; // New headlines: start from the first page
+    rtcState.newsStart[0] = rtcState.newsStart[1] = 0; // New headlines: start from the first page
     fetchGuardianHeadlines();
     Serial.printf("[MagTag] Guardian done (%d headlines)\n", rtcState.guardianCount);
     fetchTextTvHeadlines();
     Serial.printf("[MagTag] SVT Text done (%d headlines)\n", rtcState.svtCount);
+    rtcState.graph.spanHours = 0; // There is a new reading: download again when shown
+    if (rtcState.view == VIEW_GRAPHS && shownRotation == 0)
+      fetchGraphs(true);
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
 
-    time(&rtcState.lastFullUpdateEpoch);
-    lastFullUpdateMs = millis();
+    Serial.print(aioReport);
     rtcState.valid = true;
     rtcState.updateCount++;
   }
@@ -1334,7 +1913,7 @@ void setup()
   time(&nowEpoch);
 
   bool needFullUpdate = !rtcState.valid ||
-                        (nowEpoch - rtcState.lastFullUpdateEpoch) >= (FULL_UPDATE_INTERVAL_MINUTES * 60);
+                        (nowEpoch - rtcState.lastFullUpdateEpoch) >= (FULL_UPDATE_INTERVAL_MINUTES * 60 - 30);
 
   checkAlarm(); // Before the slow WiFi update, so the alarm is on time
   if (needFullUpdate)
@@ -1343,7 +1922,7 @@ void setup()
   }
   else
   {
-    Serial.println("[MagTag] Skipping WiFi (dead-reckoning wake)");
+    Serial.println("[MagTag] Skipping WiFi (clock-only wake)");
   }
 
   checkAlarm(); // Again: the update takes a while and may have brought new events
@@ -1428,7 +2007,7 @@ void loop()
       checkAlarm();
       // Same cadence as deep-sleep mode; a failed update is retried next minute
       if (!rtcState.valid ||
-          millis() - lastFullUpdateMs >= FULL_UPDATE_INTERVAL_MINUTES * 60000UL)
+          millis() - lastFullUpdateMs >= FULL_UPDATE_INTERVAL_MINUTES * 60000UL - 30000UL)
       {
         performFullUpdate();
         checkAlarm();

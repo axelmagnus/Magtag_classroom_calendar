@@ -5,15 +5,26 @@
 // =============================================================================
 
 // Set to 1 while debugging over USB Serial (disables deep sleep).
-#define DEBUG_NO_DEEP_SLEEP 1
+#define DEBUG_NO_DEEP_SLEEP 0
 
 // Set to 1 to always show the calendar (ignores the buttons and LIS3DH orientation).
 #define FORCE_CALENDAR_MODE 0
 
 // WiFi / full data refresh interval (minutes).
-// Between full refreshes, the clock uses dead-reckoning from the ESP32-S2 RTC
+// Between full refreshes, the clock runs freely on the ESP32-S2 RTC
 // and wakes once per minute (no WiFi) for a partial clock update.
-#define FULL_UPDATE_INTERVAL_MINUTES 30
+// Battery voltage, indoor temperature and humidity are sent to Adafruit IO at every full refresh.
+#define FULL_UPDATE_INTERVAL_MINUTES 15
+
+// Adafruit IO feed keys, written as "group.feed" (or just "feed" without a group).
+// A missing feed is created automatically, but the group must already exist.
+#define AIO_FEED_BATTERY "magtag-classroom-calendar.battery"
+#define AIO_FEED_TEMPERATURE "magtag-classroom-calendar.temp"
+#define AIO_FEED_HUMIDITY "magtag-classroom-calendar.humidity"
+
+// Time spans of the graphs in hours: the first is shown first, each new press of
+// button 3 shows the next. Add or remove as you like (free accounts keep 30 days).
+#define GRAPH_SPANS_HOURS {48, 7 * 24, 30 * 24}
 
 // Filter calendar events to a specific room/location (leave "" to disable).
 #define FILTER_LOCATION "B413"
@@ -54,8 +65,9 @@
 #define TEST_YEAR 2027
 #define TEST_MONTH 1
 #define TEST_DAY 25
-#define TEST_HOUR 8
-#define TEST_MINUTE 7
+#define TEST_HOUR 9
+
+#define TEST_MINUTE 31
 #define TEST_SECOND 0
 
 // Optional: override ONLY the calendar fetch date (leave "" for today).
@@ -108,6 +120,13 @@
 #define MAX_EVENTS 10
 #define MAX_TITLE_LEN 48
 #define MAX_TIME_LEN 6
+
+// The Guardian: the newest headlines from each of these searches, mixed and sorted by time.
+// {how many, search}. A minus sign leaves a tag out, | means "or".
+// Other searches: "section=science|technology&tag=tone/news", "tag=world/sweden"
+#define GUARDIAN_SEARCHES                                                             \
+  {5, "section=world&tag=tone/news,-tone/minutebyminute,-world/europe-news"}, /* World, not Europe */ \
+  {5, "tag=world/europe-news,tone/news,-tone/minutebyminute"} /* Europe */
 
 // Maximum news headlines cached
 #define MAX_HEADLINES 10
