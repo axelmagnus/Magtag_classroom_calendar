@@ -24,7 +24,7 @@
 
 // Time spans of the graphs in hours: the first is shown first, each new press of
 // button 3 shows the next. Add or remove as you like (free accounts keep 30 days).
-#define GRAPH_SPANS_HOURS {48, 7 * 24, 30 * 24}
+#define GRAPH_SPANS_HOURS {48, 24, 7 * 24, 30 * 24}
 
 // Filter calendar events to a specific room/location (leave "" to disable).
 #define FILTER_LOCATION "B413"
@@ -35,8 +35,11 @@
 
 // NeoPixel strength during the alarm (0 = off, 255 = max; very bright up close).
 #define ALARM_LED_BRIGHTNESS 255
-// Set to 1 if the lights climb the wrong way (low notes should be on the left).
-#define ALARM_LEDS_REVERSED 0
+// Strength of the flash that confirms a button press (0 = no flash).
+#define BUTTON_LED_BRIGHTNESS 80
+// NeoPixel 0 is at D11 (button 4) and NeoPixel 3 at D15 (button 1), so this must be 1
+// for the right light to flash and for low alarm notes to be on the left.
+#define ALARM_LEDS_REVERSED 1
 
 // Timezone (POSIX TZ string — Central European Time with DST).
 #define TZ_INFO "CET-1CEST,M3.5.0,M10.5.0/3"
@@ -58,19 +61,17 @@
 // =============================================================================
 // Test Date / Time Override (for bench testing without waiting for events)
 // =============================================================================
-// Set USE_TEST_DATETIME to 1 to force a fixed date/time (no NTP override).
-// Keep 0 to use today's real date & time from NTP.
-// UPD HH:MM always shows the real time of the last weather download.
-#define USE_TEST_DATETIME 1
+// Hold button 4 (D11) while you press and release RESET to use this date/time.
+// It lasts until the next reset or upload; otherwise the real time from NTP is used.
+// The update time on the screen is always the real time of the last weather download.
 #define TEST_YEAR 2027
 #define TEST_MONTH 1
 #define TEST_DAY 25
 #define TEST_HOUR 9
-
 #define TEST_MINUTE 31
 #define TEST_SECOND 0
 
-// Optional: override ONLY the calendar fetch date (leave "" for today).
+// Optional: always fetch the calendar for this date, also without D11 (leave "" for today).
 #define TEST_CALENDAR_DATE ""
 
 // =============================================================================

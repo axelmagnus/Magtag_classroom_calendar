@@ -13,7 +13,7 @@
  *  - Buttons choose the view:
  *      * BTN_1 (D15): Calendar
  *      * BTN_2 (D14): News: SVT Text and The Guardian take turns, press again for more
- *      * BTN_3 (D12): Battery and temperature graphs from Adafruit IO (press again for a longer time)
+ *      * BTN_3 (D12): Battery and temperature graphs from Adafruit IO (press again for another time span)
  *      * BTN_4 (D11): 5-day forecast
  *  - Turned on either side (LIS3DH): 5-day forecast in portrait
  */
@@ -22,6 +22,7 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <esp_sntp.h>
 #include <ArduinoJson.h>
 #include <Wire.h>
 #include <time.h>
@@ -245,20 +246,28 @@ int parseHHMMToMin(const char *hhmm)
   return h * 60 + m;
 }
 
-void applyTestDateTimeIfEnabled()
+// Test mode: started by holding D11 at power-on or reset. Kept during deep sleep,
+// cleared by the next reset.
+RTC_DATA_ATTR bool useTestDateTime = false;
+
+// Sets the clock at a fresh start: the test date, or unset until NTP has answered
+// (a soft reset can leave an old test date in the clock).
+void setStartDateTime()
 {
-#if USE_TEST_DATETIME
-  struct tm t = {};
-  t.tm_year = TEST_YEAR - 1900;
-  t.tm_mon = TEST_MONTH - 1;
-  t.tm_mday = TEST_DAY;
-  t.tm_hour = TEST_HOUR;
-  t.tm_min = TEST_MINUTE;
-  t.tm_sec = TEST_SECOND;
-  time_t epoch = mktime(&t);
-  struct timeval tv = {.tv_sec = epoch, .tv_usec = 0};
+  struct timeval tv = {};
+  if (useTestDateTime)
+  {
+    struct tm t = {};
+    t.tm_year = TEST_YEAR - 1900;
+    t.tm_mon = TEST_MONTH - 1;
+    t.tm_mday = TEST_DAY;
+    t.tm_hour = TEST_HOUR;
+    t.tm_min = TEST_MINUTE;
+    t.tm_sec = TEST_SECOND;
+    t.tm_isdst = -1;
+    tv.tv_sec = mktime(&t);
+  }
   settimeofday(&tv, nullptr);
-#endif
 }
 
 // Returns the display rotation for portrait (1 or 3, depending on which side the
@@ -291,6 +300,45 @@ int detectRotation()
 
 const uint8_t BUTTON_PINS[4] = {BTN_1, BTN_2, BTN_3, BTN_4};
 
+// A press flashes the NeoPixel above the button. This is a task of its own, so it
+// is instant even while the screen refreshes or WiFi is busy.
+TaskHandle_t buttonLedTask = nullptr;
+SemaphoreHandle_t neoPixelLock = nullptr; // Held while the NeoPixels are in use
+
+void buttonLedLoop(void *)
+{
+  Adafruit_NeoPixel pixels(NEOPIXEL_COUNT, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
+  pixels.begin();
+  for (;;)
+  {
+    uint32_t button = 0;
+    xTaskNotifyWait(0, 0, &button, portMAX_DELAY);
+    // Skipped during the alarm, which uses the same lights
+    if (button < 1 || button > NEOPIXEL_COUNT || xSemaphoreTake(neoPixelLock, 0) != pdTRUE)
+      continue;
+    int pixel = ALARM_LEDS_REVERSED ? NEOPIXEL_COUNT - button : button - 1;
+    digitalWrite(NEOPIXEL_POWER_PIN, LOW); // Power on
+    delay(2);
+    pixels.clear();
+    pixels.setPixelColor(pixel, BUTTON_LED_BRIGHTNESS, BUTTON_LED_BRIGHTNESS, BUTTON_LED_BRIGHTNESS);
+    pixels.show();
+    delay(150);
+    pixels.clear();
+    pixels.show();
+    digitalWrite(NEOPIXEL_POWER_PIN, HIGH); // Power off to save battery
+    xSemaphoreGive(neoPixelLock);
+  }
+}
+
+void setupButtonLeds()
+{
+  pinMode(NEOPIXEL_POWER_PIN, OUTPUT);
+  digitalWrite(NEOPIXEL_POWER_PIN, HIGH); // Off until needed, to save power
+  neoPixelLock = xSemaphoreCreateMutex();
+  if (neoPixelLock && BUTTON_LED_BRIGHTNESS > 0)
+    xTaskCreate(buttonLedLoop, "buttonLed", 4096, nullptr, 5, &buttonLedTask);
+}
+
 // Last pressed button (1-4), set by interrupt so presses made while the screen
 // refreshes or WiFi is busy are not lost.
 volatile uint8_t pendingButton = 0;
@@ -301,9 +349,18 @@ void IRAM_ATTR onButtonEdge(void *arg)
   int i = (int)(intptr_t)arg;
   uint32_t now = millis();
   // A press is a falling edge after 50 ms of quiet (debounce)
-  if (digitalRead(BUTTON_PINS[i]) == LOW && now - lastButtonEdgeMs[i] > 50)
-    pendingButton = i + 1;
+  bool pressed = digitalRead(BUTTON_PINS[i]) == LOW && now - lastButtonEdgeMs[i] > 50;
   lastButtonEdgeMs[i] = now;
+  if (pressed)
+  {
+    pendingButton = i + 1;
+    if (buttonLedTask)
+    {
+      BaseType_t taskWoken = pdFALSE;
+      xTaskNotifyFromISR(buttonLedTask, i + 1, eSetValueWithOverwrite, &taskWoken);
+      portYIELD_FROM_ISR(taskWoken);
+    }
+  }
 }
 
 void setupButtons()
@@ -319,7 +376,11 @@ void setupButtons()
     rtc_gpio_deinit((gpio_num_t)BUTTON_PINS[i]);
     pinMode(BUTTON_PINS[i], INPUT_PULLUP);
     if (wakeMask & (1ULL << BUTTON_PINS[i]))
+    {
       pendingButton = i + 1;
+      if (buttonLedTask)
+        xTaskNotify(buttonLedTask, i + 1, eSetValueWithOverwrite);
+    }
     attachInterruptArg(BUTTON_PINS[i], onButtonEdge, (void *)(intptr_t)i, CHANGE);
   }
 }
@@ -418,20 +479,25 @@ bool connectWiFi(uint32_t timeoutMs = 15000)
 
 void syncNtpTime()
 {
-#if USE_TEST_DATETIME
-  return; // Test time is set once at boot; don't rewind it on every update
-#endif
+  if (useTestDateTime)
+    return; // Test time is set once at boot; don't rewind it on every update
+  sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
   configTzTime(TZ_INFO, NTP_SERVER);
-  struct tm ti;
-  for (int i = 0; i < 20; i++)
+  // Wait for a new answer; the clock may already be running on an older one
+  for (int i = 0; i < 100; i++)
   {
-    if (getLocalTime(&ti, 500))
-      break;
+    if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED)
+    {
+      Serial.println("[MagTag] NTP time set");
+      return;
+    }
+    delay(100);
   }
+  Serial.println("[MagTag] No answer from NTP");
 }
 
 // Sets "UPD HH:MM" from the server's own clock, so it is the real time of the
-// download even when USE_TEST_DATETIME fakes the device clock.
+// download even when test mode fakes the device clock.
 // Header format: "Wed, 30 Dec 2026 16:23:54 GMT"
 void setLastUpdateFromHttpDate(const String &date, int utcOffsetSec)
 {
@@ -574,7 +640,7 @@ void fetchCalendar()
     url += "&date=";
     url += TEST_CALENDAR_DATE;
   }
-  else if (USE_TEST_DATETIME && strlen(dateBuf) == 10)
+  else if (useTestDateTime && strlen(dateBuf) == 10)
   {
     url += "&date=";
     url += dateBuf;
@@ -1124,7 +1190,6 @@ void drawMainCalendarView()
     y += 13;
 
     display.setFont(&SpecialElite_Regular6pt8b);
-    display.setTextColor(EPD_DARK);
     display.setCursor(8, y);
     if (ongoingIdx < 0)
       display.print("Next: ");
@@ -1203,7 +1268,6 @@ void drawMainCalendarView()
   display.setTextColor(EPD_BLACK);
   display.printf("BAT %.2f V", rtcState.batteryVoltage);
   display.setCursor(rx, 122);
-  display.setTextColor(EPD_DARK);
   display.print("Update:");
   display.setCursor(display.getCursorX() + 2, 122); // Small gap; a whole space won't fit
   display.print(rtcState.lastUpdateHHMM);
@@ -1378,10 +1442,8 @@ void drawForecastView(int rotation)
   drawSunArrow(81, base, false);
   display.setCursor(90, base);
   display.print(rtcState.sunset);
-  display.setTextColor(EPD_DARK);
   display.setCursor(portrait ? 8 : SCREEN_W - 72, portrait ? 288 : base);
   display.printf("Upd: %s", rtcState.lastUpdateHHMM);
-  display.setTextColor(EPD_BLACK);
   display.setCursor(portrait ? 84 : 144, portrait ? 288 : base);
   display.printf(portrait ? "%.2fV" : "BAT %.2fV", rtcState.batteryVoltage);
   display.setFont(nullptr);
@@ -1445,23 +1507,25 @@ int drawNewsView(bool isGuardian, int start)
   int count = isGuardian ? rtcState.guardianCount : rtcState.svtCount;
   if (start >= count)
     start = 0;
-  int y = 29;
+  display.setFont(&SpecialElite_Regular9pt8b); // The top row stays 6pt
+  const int lineH = 14; // Room for 7 lines
+  int y = 31;
   int i = start;
   for (; i < count; i++)
   {
     const char *hl = isGuardian ? rtcState.guardianHeadlines[i] : rtcState.svtHeadlines[i];
-    String lines[3];
-    int n = wrapText(hl, SCREEN_W - 26, lines, 3);
-    if (y + (n - 1) * 11 > 121)
+    String lines[5];
+    int n = wrapText(hl, SCREEN_W - 26, lines, 5);
+    if (y + (n - 1) * lineH > 120)
       break;
-    display.fillCircle(10, y - 3, 2, EPD_DARK);
+    display.fillCircle(10, y - 4, 2, EPD_BLACK);
     for (int l = 0; l < n; l++)
     {
       display.setCursor(17, y);
       display.print(lines[l]);
-      y += 11;
+      y += lineH;
     }
-    y += 4;
+    y += 3;
   }
   if (count == 0)
   {
@@ -1761,7 +1825,11 @@ void checkAlarm()
     return;
   rtcState.lastAlarmKey = key;
   Serial.printf("[MagTag] Alarm: event %s soon\n", ending ? "ends" : "starts");
+  if (neoPixelLock)
+    xSemaphoreTake(neoPixelLock, portMAX_DELAY); // Let a button flash finish first
   playAlarm(ending);
+  if (neoPixelLock)
+    xSemaphoreGive(neoPixelLock);
 }
 
 void writeAccelRegister(uint8_t reg, uint8_t value)
@@ -1885,22 +1953,32 @@ void setup()
   bool wokeFromSleep = wakeCause == ESP_SLEEP_WAKEUP_TIMER || wakeCause == ESP_SLEEP_WAKEUP_EXT1;
   bool tiltWoke = wakeCause == ESP_SLEEP_WAKEUP_EXT1 &&
                   (esp_sleep_get_ext1_wakeup_status() & (1ULL << ACCEL_INT_PIN));
-  setupButtons();
+  setupButtonLeds();
+  setupButtons(); // Flashes the light at once if a button woke us
   rtc_gpio_deinit((gpio_num_t)ACCEL_INT_PIN);
   if (!wokeFromSleep)
-    delay(1500); // Time to open the serial monitor
+  {
+    // D11 held at start, or pressed during this wait, starts test mode
+    delay(5); // Let the pull-up settle
+    bool held = digitalRead(BTN_4) == LOW;
+    if (held && buttonLedTask)
+      xTaskNotify(buttonLedTask, 4, eSetValueWithOverwrite);
+    delay(1500); // Also time to open the serial monitor
+    useTestDateTime = held || pendingButton == 4;
+    if (pendingButton == 4)
+      pendingButton = 0; // Don't open the forecast as well
+  }
   Serial.println("\n[MagTag] Booting...");
   Wire.begin();
-
-  // Disable NeoPixels to save power
-  pinMode(NEOPIXEL_POWER_PIN, OUTPUT);
-  digitalWrite(NEOPIXEL_POWER_PIN, HIGH);
 
   // The clock survives deep sleep but the time zone setting does not
   setenv("TZ", TZ_INFO, 1);
   tzset();
   if (!wokeFromSleep)
-    applyTestDateTimeIfEnabled();
+  {
+    setStartDateTime();
+    Serial.println(useTestDateTime ? "[MagTag] D11 pressed at start: using the test date" : "[MagTag] Using the real date");
+  }
 
   Serial.println("[MagTag] Initializing display...");
   display.begin(THINKINK_GRAYSCALE4);
@@ -1947,12 +2025,25 @@ void setup()
   drawCurrentView(shownRotation);
 #endif
 
+#if !DEBUG_NO_DEEP_SLEEP && !FORCE_CALENDAR_MODE
+  // Buttons pressed while the screen was refreshing
+  while ((btn = takePressedButton()) > 0)
+  {
+    if (shownRotation != 0)
+      continue;
+    selectView(btn);
+    drawCurrentView(shownRotation);
+  }
+#endif
+
 #if DEBUG_NO_DEEP_SLEEP
   Serial.println("[MagTag] DEBUG_NO_DEEP_SLEEP=1 — staying awake (deep sleep disabled).");
   Serial.flush();
 #else
   Serial.println("[MagTag] Done. Entering deep sleep.");
   Serial.flush();
+  if (neoPixelLock)
+    xSemaphoreTake(neoPixelLock, portMAX_DELAY); // Let a button flash finish first
   enterDeepSleepUntilNextMinute(tiltWakeArmed);
 #endif
 }
