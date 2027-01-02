@@ -1538,30 +1538,17 @@ int drawNewsView(bool isGuardian, int start)
   return i < count ? i : 0;
 }
 
-// Picks round numbers for a value axis with at most 3 steps (4 labels)
-void niceAxis(float &lo, float &hi, float minRange, float &step)
+#define GRAPH_LINES 5 // Horizontal lines per graph, including top and bottom
+
+// Finds the tightest axis with GRAPH_LINES evenly spaced lines, all on whole numbers,
+// that holds lo to hi. Never above limit (hi must not be above it either).
+void wholeAxis(float lo, float hi, int limit, int &first, int &step)
 {
-  if (hi - lo < minRange)
-  {
-    float mid = (lo + hi) / 2;
-    lo = mid - minRange / 2;
-    hi = mid + minRange / 2;
-  }
-  const float mantissas[] = {1, 2, 5};
-  for (float decade = 0.01f; decade < 1e5f; decade *= 10)
-  {
-    for (float m : mantissas)
-    {
-      step = m * decade;
-      float a = floorf(lo / step + 0.001f), b = ceilf(hi / step - 0.001f);
-      if (b - a <= 3)
-      {
-        lo = a * step;
-        hi = b * step;
-        return;
-      }
-    }
-  }
+  int bottom = (int)floorf(lo + 0.01f), top = (int)ceilf(hi - 0.01f); // 0.01: rounding errors
+  const int gaps = GRAPH_LINES - 1;
+  step = max(1, (top - bottom + gaps - 1) / gaps);
+  int spare = step * gaps - (top - bottom);
+  first = min(bottom - spare / 2, limit - step * gaps); // Center the curve
 }
 
 // Vertical grid lines at round local times; labels only when labelY > 0
@@ -1630,16 +1617,20 @@ void drawTimeGrid(int x0, int top, int bottom, int labelY)
   }
 }
 
-void drawGraph(const int16_t *points, float scale, float minRange, int top, int bottom, int labelY)
+// Values are points / scale. The axis lines are at multiples of 1 / unit, e.g. unit
+// 100 = hundredths, written with the given number of decimals. Values above
+// maxValue are drawn as maxValue, and the axis never goes higher.
+void drawGraph(const int16_t *points, float scale, int unit, int decimals, float maxValue, int top, int bottom, int labelY)
 {
   const int x0 = 40; // Left axis; the plot is GRAPH_POINTS pixels wide
-  float lo = 1e9f, hi = -1e9f, step = 1;
+  float lo = 1e9f, hi = -1e9f;
   for (int i = 0; i < GRAPH_POINTS; i++)
   {
     if (points[i] == GRAPH_NO_DATA)
       continue;
-    lo = min(lo, points[i] / scale);
-    hi = max(hi, points[i] / scale);
+    float v = min(points[i] / scale, maxValue);
+    lo = min(lo, v);
+    hi = max(hi, v);
   }
   bool empty = lo > hi;
 
@@ -1648,24 +1639,22 @@ void drawGraph(const int16_t *points, float scale, float minRange, int top, int 
     drawTimeGrid(x0, top, bottom, labelY);
   if (!empty)
   {
-    niceAxis(lo, hi, minRange, step);
-    int steps = lroundf((hi - lo) / step);
-    int decimals = step < 0.095f ? 2 : step < 0.95f ? 1
-                                                    : 0;
-    for (int i = 0; i <= steps; i++)
+    int first, step;
+    wholeAxis(lo * unit, hi * unit, lroundf(maxValue * unit), first, step);
+    lo = (float)first / unit;
+    hi = (float)(first + step * (GRAPH_LINES - 1)) / unit;
+    display.setFont(nullptr); // Built-in 5x7 font: 6pt digits are too tall for 5 lines
+    for (int i = 0; i < GRAPH_LINES; i++)
     {
-      int y = bottom - i * (bottom - top) / steps;
+      int y = bottom - i * (bottom - top) / (GRAPH_LINES - 1);
       display.drawFastHLine(x0, y, GRAPH_POINTS, EPD_LIGHT);
       display.drawFastHLine(x0 - 3, y, 3, EPD_DARK);
       char label[10];
-      float v = lo + i * step;
-      snprintf(label, sizeof(label), "%.*f", decimals, fabsf(v) < step / 10 ? 0.0f : v);
-      int16_t bx, by;
-      uint16_t bw, bh;
-      display.getTextBounds(label, 0, 0, &bx, &by, &bw, &bh);
-      display.setCursor(x0 - 5 - (int)bw - bx, y + 3);
+      snprintf(label, sizeof(label), "%.*f", decimals, (float)(first + i * step) / unit);
+      display.setCursor(x0 - 4 - 6 * (int)strlen(label), y - 3); // 6 px per character
       display.print(label);
     }
+    display.setFont(&SpecialElite_Regular6pt8b);
   }
   display.drawFastVLine(x0, top, bottom - top, EPD_DARK);
   display.drawFastHLine(x0, bottom, GRAPH_POINTS, EPD_DARK);
@@ -1682,7 +1671,7 @@ void drawGraph(const int16_t *points, float scale, float minRange, int top, int 
   {
     if (points[i] == GRAPH_NO_DATA)
       continue;
-    int y = bottom - lroundf((points[i] / scale - lo) / (hi - lo) * (bottom - top));
+    int y = bottom - lroundf((min(points[i] / scale, maxValue) - lo) / (hi - lo) * (bottom - top));
     bool joined = lastI >= 0 && i - lastI <= maxGap;
     // Two pixels thick, to stand out from the grid
     display.drawLine(x0 + (joined ? lastI : i), joined ? lastY : y, x0 + i, y, EPD_BLACK);
@@ -1723,10 +1712,10 @@ void drawGraphsView()
   }
   else
   {
-    drawGraph(g.battery, 1000, 0.1f, 24, 58, 0);
-    display.setCursor(42, 71); // Clear of the axis labels
+    drawGraph(g.battery, 1000, 100, 2, GRAPH_BATTERY_MAX_V, 23, 59, 0);
+    display.setCursor(42, 70); // Clear of the axis labels
     display.print("Indoor temperature");
-    drawGraph(g.temperature, 100, 2.0f, 76, 109, 121);
+    drawGraph(g.temperature, 100, 1, 0, 1000.0f, 74, 110, 122);
   }
   display.setFont(nullptr);
   display.display();

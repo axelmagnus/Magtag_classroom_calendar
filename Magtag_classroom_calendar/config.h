@@ -26,6 +26,9 @@
 // button 3 shows the next. Add or remove as you like (free accounts keep 30 days).
 #define GRAPH_SPANS_HOURS {48, 24, 7 * 24, 30 * 24}
 
+// Top limit of the battery graph (a full battery). Higher readings are drawn at this line.
+#define GRAPH_BATTERY_MAX_V 4.20f
+
 // Filter calendar events to a specific room/location (leave "" to disable).
 #define FILTER_LOCATION "B413"
 
